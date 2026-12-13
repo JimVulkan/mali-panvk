@@ -575,6 +575,150 @@ vk_sync_timeline_wait(struct vk_device *device,
    return result;
 }
 
+static VkResult
+vk_sync_timeline_wait_many(struct vk_device *device,
+                           uint32_t wait_count,
+                           const struct vk_sync_wait *waits,
+                           enum vk_sync_wait_flags wait_flags,
+                           uint64_t abs_timeout_ns)
+{
+   if (!(wait_flags & VK_SYNC_WAIT_ANY)) {
+      for (uint32_t i = 0; i < wait_count; i++) {
+         VkResult result = vk_sync_timeline_wait(device, waits[i].sync,
+                                                 waits[i].wait_value,
+                                                 wait_flags, abs_timeout_ns);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+      return VK_SUCCESS;
+   }
+
+   struct vk_sync_timeline_point *stack_points[32];
+   struct vk_sync_wait stack_waits[32];
+   struct vk_sync_timeline_point **points = stack_points;
+   struct vk_sync_wait *point_waits = stack_waits;
+
+   if (wait_count > ARRAY_SIZE(stack_points)) {
+      points = vk_alloc(&device->alloc, wait_count * sizeof(*points), 8,
+                        VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+      point_waits = vk_alloc(&device->alloc, wait_count * sizeof(*point_waits), 8,
+                             VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+      if (!points || !point_waits) {
+         vk_free(&device->alloc, points);
+         vk_free(&device->alloc, point_waits);
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   VkResult final_result = VK_TIMEOUT;
+
+   for (;;) {
+      uint32_t nr_points = 0;
+      bool has_unsubmitted = false;
+      bool satisfied = false;
+      VkResult result = VK_SUCCESS;
+
+      for (uint32_t i = 0; i < wait_count; i++) {
+         if (waits[i].wait_value == 0) {
+            satisfied = true;
+            break;
+         }
+
+         struct vk_sync_timeline_state *state =
+            to_vk_sync_timeline_state(waits[i].sync);
+         mtx_lock(&state->mutex);
+
+         result = vk_sync_timeline_gc_locked(device, state, false);
+         if (result != VK_SUCCESS) {
+            mtx_unlock(&state->mutex);
+            break;
+         }
+
+         if (state->highest_past >= waits[i].wait_value ||
+             ((wait_flags & VK_SYNC_WAIT_PENDING) &&
+              state->highest_pending >= waits[i].wait_value)) {
+            mtx_unlock(&state->mutex);
+            satisfied = true;
+            break;
+         }
+
+         struct vk_sync_timeline_point *pt = NULL;
+         VkResult pt_res = vk_sync_timeline_get_point_locked(
+            device, state, waits[i].wait_value, &pt);
+         mtx_unlock(&state->mutex);
+
+         if (pt_res == VK_SUCCESS) {
+            if (!pt) {
+               satisfied = true;
+               break;
+            }
+            points[nr_points] = pt;
+            point_waits[nr_points] = (struct vk_sync_wait) {
+               .sync = &pt->sync,
+               .stage_mask = ~(VkPipelineStageFlags2)0,
+               .wait_value = 0,
+            };
+            nr_points++;
+         } else {
+            has_unsubmitted = true;
+         }
+      }
+
+      if (result != VK_SUCCESS || satisfied) {
+         for (uint32_t j = 0; j < nr_points; j++)
+            vk_sync_timeline_point_unref(device, points[j]);
+         final_result = result;
+         break;
+      }
+
+      uint64_t now_ns = os_time_get_nano();
+      if (now_ns >= abs_timeout_ns) {
+         for (uint32_t j = 0; j < nr_points; j++)
+            vk_sync_timeline_point_unref(device, points[j]);
+         final_result = VK_TIMEOUT;
+         break;
+      }
+
+      uint64_t step_timeout = abs_timeout_ns;
+      if (has_unsubmitted) {
+         uint64_t cap = now_ns + 500000ull; /* 500 us */
+         if (cap < step_timeout)
+            step_timeout = cap;
+      }
+
+      if (nr_points > 0) {
+         result = vk_sync_wait_many(device, nr_points, point_waits,
+                                    VK_SYNC_WAIT_ANY, step_timeout);
+      } else {
+         struct timespec ts = { .tv_sec = 0, .tv_nsec = 500000 };
+         uint64_t rem = step_timeout - now_ns;
+         if (rem < 500000ull)
+            ts.tv_nsec = (long)rem;
+         nanosleep(&ts, NULL);
+         result = VK_TIMEOUT;
+      }
+
+      for (uint32_t j = 0; j < nr_points; j++)
+         vk_sync_timeline_point_unref(device, points[j]);
+
+      if (result != VK_SUCCESS && result != VK_TIMEOUT) {
+         final_result = result;
+         break;
+      }
+      if (result == VK_TIMEOUT && step_timeout == abs_timeout_ns) {
+         final_result = VK_TIMEOUT;
+         break;
+      }
+   }
+
+   if (points != stack_points) {
+      vk_free(&device->alloc, points);
+      vk_free(&device->alloc, point_waits);
+   }
+
+   return final_result;
+}
+
 struct vk_sync_timeline_type
 vk_sync_timeline_get_type(const struct vk_sync_type *point_sync_type)
 {
@@ -592,6 +736,7 @@ vk_sync_timeline_get_type(const struct vk_sync_type *point_sync_type)
          .signal = vk_sync_timeline_signal,
          .get_value = vk_sync_timeline_get_value,
          .wait = vk_sync_timeline_wait,
+         .wait_many = vk_sync_timeline_wait_many,
       },
       .point_sync_type = point_sync_type,
    };
