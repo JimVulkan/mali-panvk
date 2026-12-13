@@ -2437,11 +2437,11 @@ kbase_csf_thread(void *arg)
    /* KBASE_CSF_DEBUG=1: the state of every ring about once a second while work is pending. */
    const bool dbg = debug_get_bool_option("KBASE_CSF_DEBUG", false);
    const bool poll_stats = debug_get_bool_option("KBASE_CSF_POLL_STATS", false);
-   /* PANVK_CSF_POLL_US: -1 = adaptive (200 -> 500 -> 1000 us), 0 = event-only (50 ms fallback),
-    * > 0 = fixed busy poll interval in microseconds. */
+   /* PANVK_CSF_POLL_US: -1 = event-driven via CSF POLLIN + wake_fd with 2 ms busy safety
+    * fallback (default), 0 = event-driven with 50 ms fallback, > 0 = custom busy fallback
+    * timeout in microseconds. */
    const int64_t poll_us_cfg = debug_get_num_option("PANVK_CSF_POLL_US", -1);
    unsigned polls = 0;
-   unsigned idle_polls = 0;
    uint64_t stat_irq = 0, stat_wake = 0, stat_tmo = 0, stat_done = 0;
 
    for (;;) {
@@ -2455,8 +2455,9 @@ kbase_csf_thread(void *arg)
          break;
 
       /* The event is a wakeup, not the completion record: the seqnos are. Wake immediately on
-       * submit via wake_fd when idle, and adaptively back off while busy to balance latency
-       * against wakeup/CPU overhead. */
+       * idle-to-busy submit and shutdown via wake_fd, rely on kdev->base.fd POLLIN for GPU
+       * completions, and keep a bounded timeout while busy in case an event raced with
+       * submission recording. */
       struct pollfd pfds[2] = {
          {.fd = kdev->base.fd, .events = POLLIN},
          {.fd = c->wake_fd, .events = POLLIN},
@@ -2465,14 +2466,11 @@ kbase_csf_thread(void *arg)
       int64_t wait_us;
       if (!busy) {
          wait_us = 50000;
-         idle_polls = 0;
       } else if (poll_us_cfg == 0) {
          wait_us = 50000;
       } else if (poll_us_cfg > 0) {
          wait_us = poll_us_cfg;
       } else {
-         /* Event-driven via kdev->base.fd CSF IRQ, with a 2 ms safety fallback while busy
-          * in case an IRQ raced with submission recording. */
          wait_us = 2000;
       }
       const struct timespec ts = {wait_us / 1000000, (wait_us % 1000000) * 1000};
@@ -2481,11 +2479,12 @@ kbase_csf_thread(void *arg)
          if (nfds == 2 && (pfds[1].revents & POLLIN)) {
             uint64_t drained;
             (void)read(c->wake_fd, &drained, sizeof(drained));
-            idle_polls = 0;
-            stat_wake++;
+            if (unlikely(poll_stats))
+               stat_wake++;
          }
          if (pfds[0].revents & POLLIN) {
-            stat_irq++;
+            if (unlikely(poll_stats))
+               stat_irq++;
             uint8_t notes[KBASE_CSF_NOTIFICATION_SIZE * 8];
             const ssize_t got = read(kdev->base.fd, notes, sizeof(notes));
             for (ssize_t o = 0; o + KBASE_CSF_NOTIFICATION_SIZE <= got;
@@ -2510,10 +2509,18 @@ kbase_csf_thread(void *arg)
                }
                pthread_mutex_unlock(&c->lock);
             }
+         } else if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            pthread_mutex_lock(&c->lock);
+            list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link)
+               g->faulted = true;
+            const bool should_stop = c->stop;
+            pthread_mutex_unlock(&c->lock);
+            if (should_stop || (pfds[0].revents & POLLNVAL))
+               break;
          }
       } else if (pr == 0 && busy) {
-         stat_tmo++;
-         idle_polls++;
+         if (unlikely(poll_stats))
+            stat_tmo++;
       }
 
       if (dbg && busy && ++polls % 500 == 0) {
@@ -2560,12 +2567,13 @@ kbase_csf_thread(void *arg)
             fin[i].done(fin[i].data, fin_ok[i]);
       }
       if (n) {
-         idle_polls = 0;
-         stat_done += n;
-         if (poll_stats && (stat_done % 500 < n)) {
-            mesa_logi("kbase csf poll stats: done=%" PRIu64 " irq=%" PRIu64 " wake=%" PRIu64
-                      " tmo=%" PRIu64,
-                      stat_done, stat_irq, stat_wake, stat_tmo);
+         if (unlikely(poll_stats)) {
+            stat_done += n;
+            if (stat_done % 500 < n) {
+               mesa_logi("kbase csf poll stats: done=%" PRIu64 " irq=%" PRIu64 " wake=%" PRIu64
+                         " tmo=%" PRIu64,
+                         stat_done, stat_irq, stat_wake, stat_tmo);
+            }
          }
          pthread_mutex_lock(&c->lock);
          for (unsigned i = 0; i < n; i++)

@@ -582,6 +582,9 @@ vk_sync_timeline_wait_many(struct vk_device *device,
                            enum vk_sync_wait_flags wait_flags,
                            uint64_t abs_timeout_ns)
 {
+   if (wait_count == 0)
+      return VK_SUCCESS;
+
    if (!(wait_flags & VK_SYNC_WAIT_ANY)) {
       for (uint32_t i = 0; i < wait_count; i++) {
          VkResult result = vk_sync_timeline_wait(device, waits[i].sync,
@@ -659,8 +662,11 @@ vk_sync_timeline_wait_many(struct vk_device *device,
                .wait_value = 0,
             };
             nr_points++;
-         } else {
+         } else if (pt_res == VK_NOT_READY) {
             has_unsubmitted = true;
+         } else {
+            result = pt_res;
+            break;
          }
       }
 
@@ -680,37 +686,52 @@ vk_sync_timeline_wait_many(struct vk_device *device,
       }
 
       uint64_t step_timeout = abs_timeout_ns;
-      if (has_unsubmitted) {
-         uint64_t cap = now_ns + 500000ull; /* 500 us */
-         if (cap < step_timeout)
-            step_timeout = cap;
-      }
+      if (has_unsubmitted && abs_timeout_ns - now_ns > 500000ull)
+         step_timeout = now_ns + 500000ull; /* 500 us */
 
       if (nr_points > 0) {
          result = vk_sync_wait_many(device, nr_points, point_waits,
                                     VK_SYNC_WAIT_ANY, step_timeout);
       } else {
-         struct timespec ts = { .tv_sec = 0, .tv_nsec = 500000 };
-         uint64_t rem = step_timeout - now_ns;
-         if (rem < 500000ull)
-            ts.tv_nsec = (long)rem;
-         nanosleep(&ts, NULL);
+         uint64_t rem_us = (step_timeout - now_ns + 999ull) / 1000ull;
+         os_time_sleep((int64_t)MIN2(rem_us, 500ull));
          result = VK_TIMEOUT;
       }
 
       for (uint32_t j = 0; j < nr_points; j++)
          vk_sync_timeline_point_unref(device, points[j]);
 
-      if (result != VK_SUCCESS && result != VK_TIMEOUT) {
+      if (result == VK_SUCCESS) {
+         /* At least one pending point with value >= wait_value has completed.
+          * Advance highest_past where possible, then return immediately even
+          * if another concurrent waiter still holds a reference to that point.
+          */
+         for (uint32_t i = 0; i < wait_count; i++) {
+            struct vk_sync_timeline_state *state =
+               to_vk_sync_timeline_state(waits[i].sync);
+            mtx_lock(&state->mutex);
+            VkResult gc_res = vk_sync_timeline_gc_locked(device, state, false);
+            mtx_unlock(&state->mutex);
+            if (gc_res != VK_SUCCESS) {
+               final_result = gc_res;
+               goto out;
+            }
+         }
+         final_result = VK_SUCCESS;
+         break;
+      }
+
+      if (result != VK_TIMEOUT) {
          final_result = result;
          break;
       }
-      if (result == VK_TIMEOUT && step_timeout == abs_timeout_ns) {
+      if (step_timeout == abs_timeout_ns) {
          final_result = VK_TIMEOUT;
          break;
       }
    }
 
+out:
    if (points != stack_points) {
       vk_free(&device->alloc, points);
       vk_free(&device->alloc, point_waits);
