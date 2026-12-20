@@ -1387,6 +1387,43 @@ struct v9_gs_out {
    unsigned ncomp;
 };
 
+static void
+v9_collect_gs_output_type(const struct glsl_type *type, unsigned loc, unsigned frac,
+                          struct v9_gs_out *outs, unsigned *n, uint64_t *written)
+{
+   if (glsl_type_is_struct_or_ifc(type)) {
+      const unsigned nfields = glsl_get_length(type);
+      for (unsigned f = 0; f < nfields; f++) {
+         const struct glsl_type *ft = glsl_get_struct_field(type, f);
+         v9_collect_gs_output_type(ft, loc, 0, outs, n, written);
+         loc += glsl_count_attribute_slots(ft, false);
+      }
+      return;
+   }
+   if (glsl_type_is_array(type) || glsl_type_is_matrix(type)) {
+      const unsigned elems = glsl_get_length(type);
+      const struct glsl_type *elem =
+         glsl_type_is_array(type) ? glsl_get_array_element(type) : glsl_get_column_type(type);
+      const unsigned step = glsl_count_attribute_slots(elem, false);
+      for (unsigned e = 0; e < elems; e++)
+         v9_collect_gs_output_type(elem, loc + e * step, frac, outs, n, written);
+      return;
+   }
+   if (!glsl_type_is_vector_or_scalar(type) || glsl_get_bit_size(type) != 32 || loc >= 64)
+      return;
+   const unsigned ncomp = MIN2(frac + glsl_get_vector_elements(type), 4u);
+   for (unsigned i = 0; i < *n; i++) {
+      if (outs[i].loc == loc) {
+         outs[i].ncomp = MAX2(outs[i].ncomp, ncomp);
+         *written |= BITFIELD64_BIT(loc);
+         return;
+      }
+   }
+   if (*n < 32)
+      outs[(*n)++] = (struct v9_gs_out){.loc = loc, .ncomp = ncomp};
+   *written |= BITFIELD64_BIT(loc);
+}
+
 /* The geometry shader's generic outputs, before the lowering turns them into stores. */
 static unsigned
 v9_collect_gs_outputs(nir_shader *nir, struct v9_gs_out *outs, uint64_t *written)
@@ -1396,27 +1433,8 @@ v9_collect_gs_outputs(nir_shader *nir, struct v9_gs_out *outs, uint64_t *written
    nir_foreach_shader_out_variable(var, nir) {
       if (var->data.compact || var->data.location < VARYING_SLOT_VAR0)
          continue;
-      const struct glsl_type *type = var->type;
-      const unsigned elems = glsl_type_is_array(type) ? glsl_get_length(type) : 1;
-      const struct glsl_type *elem = glsl_type_is_array(type) ? glsl_get_array_element(type) : type;
-      if (!glsl_type_is_vector_or_scalar(elem) || glsl_get_bit_size(elem) != 32)
-         continue;
-      for (unsigned e = 0; e < elems; e++) {
-         const unsigned loc = var->data.location + e;
-         if (loc >= 64)
-            continue;
-         const unsigned ncomp = var->data.location_frac + glsl_get_vector_elements(elem);
-         bool found = false;
-         for (unsigned i = 0; i < n; i++) {
-            if (outs[i].loc == loc) {
-               outs[i].ncomp = MAX2(outs[i].ncomp, ncomp);
-               found = true;
-            }
-         }
-         if (!found && n < 32)
-            outs[n++] = (struct v9_gs_out){.loc = loc, .ncomp = MIN2(ncomp, 4)};
-         *written |= BITFIELD64_BIT(loc);
-      }
+      v9_collect_gs_output_type(var->type, var->data.location, var->data.location_frac,
+                                outs, &n, written);
    }
    return n;
 }
@@ -2717,6 +2735,7 @@ panvk_compile_shader(struct panvk_device *dev,
       struct panvk_shader_variant *variant =
          (struct panvk_shader_variant *)panvk_shader_only_variant(shader);
       nir_shader *nir = info->nir;
+      NIR_PASS(_, nir, nir_split_per_member_structs);
 
       const unsigned in_verts = mesa_vertices_per_prim(nir->info.gs.input_primitive);
       const unsigned out_verts = mesa_vertices_per_prim(nir->info.gs.output_primitive);

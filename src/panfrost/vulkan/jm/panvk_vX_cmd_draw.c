@@ -1811,7 +1811,7 @@ prepare_draw_layer(struct panvk_cmd_buffer *cmdbuf,
       const bool writes_pos =
          cmdbuf->state.gfx.gs.shader
             ? panvk_shader_only_variant(cmdbuf->state.gfx.gs.shader)->gs.max_output_prims != 0
-            : pan_varying_layout_find_slot(&vs->info.varyings.formats, VARYING_SLOT_POS);
+            : pan_varying_layout_find_slot(&vs->info.varyings.formats, VARYING_SLOT_POS) != NULL;
       bool needs_tiling =
          writes_pos &&
          (!cmdbuf->vk.dynamic_graphics_state.rs.rasterizer_discard_enable ||

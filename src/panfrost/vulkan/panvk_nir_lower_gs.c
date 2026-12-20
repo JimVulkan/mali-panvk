@@ -596,6 +596,47 @@ stream_count_addr(nir_builder *b, struct lower_gs_state *st, unsigned s)
    return nir_iadd(b, st->xfb_counts, nir_u2u64(b, nir_imul_imm(b, i, 4)));
 }
 
+static void
+emit_gs_output_deref(nir_builder *b, struct lower_gs_state *st, nir_def *slot,
+                     nir_deref_instr *d, unsigned loc, unsigned frac)
+{
+   const struct glsl_type *type = d->type;
+   if (glsl_type_is_struct_or_ifc(type)) {
+      const unsigned nfields = glsl_get_length(type);
+      for (unsigned f = 0; f < nfields; f++) {
+         const struct glsl_type *ft = glsl_get_struct_field(type, f);
+         emit_gs_output_deref(b, st, slot, nir_build_deref_struct(b, d, f), loc, 0);
+         loc += glsl_count_attribute_slots(ft, false);
+      }
+      return;
+   }
+   if (glsl_type_is_array(type) || glsl_type_is_matrix(type)) {
+      const unsigned elems = glsl_get_length(type);
+      const struct glsl_type *elem =
+         glsl_type_is_array(type) ? glsl_get_array_element(type) : glsl_get_column_type(type);
+      const unsigned step = glsl_count_attribute_slots(elem, false);
+      for (unsigned e = 0; e < elems; e++)
+         emit_gs_output_deref(b, st, slot, nir_build_deref_array_imm(b, d, e), loc + e * step,
+                              frac);
+      return;
+   }
+   if (!glsl_type_is_vector_or_scalar(type) || loc >= 64)
+      return;
+
+   nir_def *val = nir_load_deref(b, d);
+   if (val->bit_size != 32)
+      return;
+
+   nir_def *offset = load_slot_offset(b, st->out_offsets, loc);
+
+   /* A slot the fragment shader does not read has no home in the generic buffer. */
+   nir_push_if(b, nir_ine_imm(b, offset, PANVK_GS_SLOT_UNUSED));
+   nir_def *byte = nir_iadd(b, nir_imul(b, slot, st->out_general_stride),
+                            nir_iadd_imm(b, offset, frac * 4));
+   store_components(b, st->out_general, byte, val);
+   nir_pop_if(b, NULL);
+}
+
 /*
  * EmitVertex(). nir_lower_gs_intrinsics has already given us the running vertex counter, and
  * nir_lower_io_vars_to_temporaries has already turned the shader's outputs into variables we can read
@@ -726,32 +767,10 @@ lower_emit_vertex(nir_builder *b, nir_intrinsic_instr *intr, struct lower_gs_sta
              var->data.compact)
             continue;
 
-         /* One location per element of an output array, each at the component the variable
-          * starts at (location_frac packs several outputs into one location). */
-         const struct glsl_type *type = var->type;
-         const unsigned elems = glsl_type_is_array(type) ? glsl_get_length(type) : 1;
-         const struct glsl_type *elem_type = glsl_type_is_array(type) ? glsl_get_array_element(type)
-                                                                      : type;
-         if (!glsl_type_is_vector_or_scalar(elem_type))
-            continue;
-
-         for (unsigned e = 0; e < elems; e++) {
-            nir_deref_instr *d = nir_build_deref_var(b, var);
-            if (glsl_type_is_array(type))
-               d = nir_build_deref_array_imm(b, d, e);
-            nir_def *val = nir_load_deref(b, d);
-            if (val->bit_size != 32)
-               continue;
-
-            nir_def *offset = load_slot_offset(b, st->out_offsets, loc + e);
-
-            /* A slot the fragment shader does not read has no home in the generic buffer. */
-            nir_push_if(b, nir_ine_imm(b, offset, PANVK_GS_SLOT_UNUSED));
-            nir_def *byte = nir_iadd(b, nir_imul(b, slot, st->out_general_stride),
-                                     nir_iadd_imm(b, offset, var->data.location_frac * 4));
-            store_components(b, st->out_general, byte, val);
-            nir_pop_if(b, NULL);
-         }
+         /* Recursively walk structs/interfaces, matrices, and arrays into their
+          * attribute slots (location_frac packs several outputs into one location). */
+         emit_gs_output_deref(b, st, slot, nir_build_deref_var(b, var), loc,
+                              var->data.location_frac);
       }
 
       if (st->xfb_dwords)

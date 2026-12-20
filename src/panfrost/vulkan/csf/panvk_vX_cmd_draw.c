@@ -3843,7 +3843,16 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
       return;
 
    const uint32_t vpp = MAX2(gs->gs.input_verts_per_prim, 1);
-   const uint32_t max_vertices = PANVK_GS_INDIRECT_MAX_PRIMS * vpp + vpp;
+   /* Size indirect GS scratch buffers up to ~16 MiB instead of capping every shader
+    * at 4096 primitives, so small-expansion geometry shaders handle high-poly indirect draws. */
+   const uint32_t out_v_per_prim = MAX2(gs->gs.invocations * gs->gs.max_output_verts, 1u);
+   const uint32_t out_i_per_prim =
+      MAX2(gs->gs.invocations * gs->gs.max_output_prims * gs->gs.output_verts_per_prim, 1u);
+   const uint32_t out_bytes_per_prim =
+      out_v_per_prim * (16u + out_rec->gs.rec_stride) + out_i_per_prim * 4u;
+   const uint32_t indirect_max_prims =
+      CLAMP((16u << 20) / MAX2(out_bytes_per_prim, 16u), PANVK_GS_INDIRECT_MAX_PRIMS, 262144u);
+   const uint32_t max_vertices = indirect_max_prims * vpp + vpp;
    const uint32_t index_records =
       draw->index.index_size ? gs_index_records(cmdbuf, draw) : 0;
 
@@ -3856,7 +3865,7 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
                         gs_topology(draw->prim) != PANVK_GS_TOPO_LIST;
    const bool direct_restart = restart && !draw->indirect.buffer_dev_addr;
    const uint32_t unroll_cap =
-      direct_restart ? gs_prims_per_instance(draw, gs) : PANVK_GS_INDIRECT_MAX_PRIMS;
+      direct_restart ? gs_prims_per_instance(draw, gs) : indirect_max_prims;
    struct panvk_draw_info unrolled;
    struct pan_ptr unroll = {0};
    uint64_t unroll_in_cmd = 0, unroll_ib = 0;
@@ -3909,9 +3918,9 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
       /* Records at the padded stride of the largest vertex job, for as many instances as twice
        * the primitive cap could need. */
       recs = pan_padded_vertex_count(indexed ? recs : max_vertices);
-      inst = MAX2(1, 2 * PANVK_GS_INDIRECT_MAX_PRIMS * vpp / recs);
+      inst = MAX2(1, 2 * indirect_max_prims * vpp / recs);
       prims_per_instance = 0;
-      in_prims = PANVK_GS_INDIRECT_MAX_PRIMS;
+      in_prims = indirect_max_prims;
       /* A direct draw with restart: every instance it has, and at most the primitives it
        * would have without restart. */
       if (direct_restart) {
