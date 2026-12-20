@@ -837,7 +837,10 @@ init_tiler(struct panvk_gpu_queue *queue)
       if (!pan_kmod_kbase_csf_tiler_heap_create(
              dev->kmod.dev, tiler_heap->chunk_size, phys_dev->csf.tiler.initial_chunks,
              phys_dev->csf.tiler.max_chunks, 65535, &tiler_heap->context.dev_addr,
-             &first_chunk)) {
+             &first_chunk) &&
+          !pan_kmod_kbase_csf_tiler_heap_create(
+             dev->kmod.dev, tiler_heap->chunk_size, phys_dev->csf.tiler.initial_chunks,
+             64, 65535, &tiler_heap->context.dev_addr, &first_chunk)) {
          result = panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
                                "Failed to create a tiler heap context");
          goto err_free_desc;

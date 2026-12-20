@@ -561,10 +561,14 @@ panvk_physical_device_init(struct panvk_physical_device *device,
       goto fail;
 
    if (arch >= 10) {
-      /* XXX: Make dri options for thoses */
-      device->csf.tiler.chunk_size = 2 * 1024 * 1024;
-      device->csf.tiler.initial_chunks = 5;
-      device->csf.tiler.max_chunks = 64;
+      /* XXX: Make dri options for those.
+       * Use 4 MiB chunks with a 192-chunk (768 MiB) lazy on-demand ceiling
+       * (only 12 MiB allocated upfront, staying within kbase MEM_JIT_INIT's
+       * 255-allocation budget) so high-poly multi-light scenes (e.g. Blender
+       * EEVEE virtual shadow maps) do not hit fatal tiler heap OOM. */
+      device->csf.tiler.chunk_size = 4 * 1024 * 1024;
+      device->csf.tiler.initial_chunks = 3;
+      device->csf.tiler.max_chunks = 192;
    }
 
    if (arch != 10)
