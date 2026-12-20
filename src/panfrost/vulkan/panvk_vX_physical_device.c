@@ -227,6 +227,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_shader_subgroup_vote = true,
       .EXT_shader_tile_image = PAN_ARCH >= 9,
       .EXT_shader_uniform_buffer_unsized_array = true,
+      .EXT_shader_viewport_index_layer = PAN_ARCH >= 10,
       .EXT_subgroup_size_control = true,
 #ifdef PANVK_USE_WSI_PLATFORM
       .EXT_swapchain_maintenance1 = true,
@@ -472,7 +473,7 @@ panvk_per_arch(get_physical_device_features)(
       .vulkanMemoryModel = true,
       .vulkanMemoryModelDeviceScope = true,
       .vulkanMemoryModelAvailabilityVisibilityChains = true,
-      .shaderOutputViewportIndex = false,
+      .shaderOutputViewportIndex = PAN_ARCH >= 10,
       .shaderOutputLayer = PAN_ARCH >= 10,
       .subgroupBroadcastDynamicId = true,
 

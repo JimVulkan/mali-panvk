@@ -918,9 +918,10 @@ prepare_vp(struct panvk_cmd_buffer *cmdbuf)
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
    const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
-   /* A geometry shader writing gl_ViewportIndex widens both boxes to every viewport
+   /* A vertex or geometry shader writing gl_ViewportIndex widens both boxes to every viewport
     * (panvk_multi_viewport). */
    const bool multi_dirty = gfx_state_dirty(cmdbuf, GS) ||
+                            gfx_state_dirty(cmdbuf, VS) ||
                             dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORT_COUNT) ||
                             dyn_gfx_state_dirty(cmdbuf, VP_SCISSOR_COUNT);
 
@@ -989,9 +990,10 @@ prepare_vp(struct panvk_cmd_buffer *cmdbuf)
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
    const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
-   /* A geometry shader writing gl_ViewportIndex widens the box to every viewport
+   /* A vertex or geometry shader writing gl_ViewportIndex widens the box to every viewport
     * (panvk_multi_viewport). */
    const bool multi_dirty = gfx_state_dirty(cmdbuf, GS) ||
+                            gfx_state_dirty(cmdbuf, VS) ||
                             dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORT_COUNT) ||
                             dyn_gfx_state_dirty(cmdbuf, VP_SCISSOR_COUNT);
 

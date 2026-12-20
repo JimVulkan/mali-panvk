@@ -2184,13 +2184,114 @@ panvk_nir_lower_cull_vs(nir_shader *nir, unsigned clip_count)
  * names -- the index arrives flat in PANVK_GS_VIEWPORT_INDEX_SLOT, the rectangles in a table the
  * draw path fills (fs.viewport_rects).
  */
+#if PAN_ARCH >= 10
+/*
+ * gl_ViewportIndex written directly from a vertex shader (shaderOutputViewportIndex).
+ * Mirrors v9_build_gs_rast: remap gl_Position in clip space from viewport i to viewport 0's
+ * hardware transform, and pass the flat viewport index in PANVK_GS_VIEWPORT_INDEX_SLOT for
+ * panvk_nir_lower_viewport_scissor_fs to clip fragments outside viewport i.
+ */
+static bool
+panvk_nir_lower_viewport_index_vs(nir_shader *nir)
+{
+   nir_variable *vp_var =
+      nir_find_variable_with_location(nir, nir_var_shader_out, VARYING_SLOT_VIEWPORT);
+   nir_variable *pos_var =
+      nir_find_variable_with_location(nir, nir_var_shader_out, VARYING_SLOT_POS);
+   if (!vp_var || !pos_var || !glsl_type_is_scalar(vp_var->type))
+      return false;
+
+   NIR_PASS(_, nir, nir_lower_returns);
+   NIR_PASS(_, nir, nir_lower_var_copies);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   vp_var->data.mode = nir_var_shader_temp;
+   vp_var->data.location = 0;
+
+   nir_variable *pos_tmp =
+      nir_local_variable_create(impl, pos_var->type, "panvk_vp_pos_tmp");
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_deref)
+            continue;
+         nir_deref_instr *d = nir_instr_as_deref(instr);
+         if (d->deref_type == nir_deref_type_var && d->var == pos_var) {
+            d->var = pos_tmp;
+            d->modes = nir_var_function_temp;
+         }
+      }
+   }
+   nir_fixup_deref_modes(nir);
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_store_var(&b, vp_var, nir_imm_intN_t(&b, 0, glsl_get_bit_size(vp_var->type)), 0x1);
+   nir_store_var(&b, pos_tmp, nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f), 0xf);
+
+   b.cursor = nir_after_impl(impl);
+   nir_def *idx = nir_load_var(&b, vp_var);
+   if (idx->bit_size != 32)
+      idx = nir_u2u32(&b, idx);
+   nir_def *clip = nir_load_var(&b, pos_tmp);
+
+   nir_variable *vpi = nir_variable_create(nir, nir_var_shader_out, glsl_uint_type(),
+                                           "panvk_viewport_index");
+   vpi->data.location = PANVK_GS_VIEWPORT_INDEX_SLOT;
+   vpi->data.interpolation = INTERP_MODE_FLAT;
+   nir_store_var(&b, vpi, idx, 0x1);
+
+   nir_def *rects = load_sysval(&b, graphics, 64, fs.viewport_rects);
+   nir_push_if(&b, nir_ine_imm(&b, rects, 0));
+   nir_def *moved;
+   {
+      nir_def *xf0 = nir_iadd_imm(&b, rects, -(int64_t)(PANVK_GS_MAX_VIEWPORTS * 24));
+      nir_def *i = nir_umin(&b, idx, nir_imm_int(&b, PANVK_GS_MAX_VIEWPORTS - 1));
+      nir_def *xfi = nir_iadd(&b, xf0, nir_u2u64(&b, nir_imul_imm(&b, i, 24)));
+      nir_def *w = nir_channel(&b, clip, 3);
+      nir_def *c[4];
+      for (unsigned k = 0; k < 3; k++) {
+         nir_def *s0 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, xf0, k * 4), .align_mul = 4);
+         nir_def *o0 =
+            nir_load_global(&b, 1, 32, nir_iadd_imm(&b, xf0, 12 + k * 4), .align_mul = 4);
+         nir_def *si = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, xfi, k * 4), .align_mul = 4);
+         nir_def *oi =
+            nir_load_global(&b, 1, 32, nir_iadd_imm(&b, xfi, 12 + k * 4), .align_mul = 4);
+         nir_def *v = nir_channel(&b, clip, k);
+         nir_def *m = nir_fdiv(&b, nir_ffma(&b, si, v, nir_fmul(&b, nir_fsub(&b, oi, o0), w)), s0);
+         c[k] = nir_bcsel(&b, nir_feq_imm(&b, s0, 0.0), v, m);
+      }
+      c[3] = w;
+      moved = nir_vec(&b, c, 4);
+   }
+   nir_pop_if(&b, NULL);
+   clip = nir_if_phi(&b, moved, clip);
+   nir_store_var(&b, pos_var, clip, 0xf);
+
+   nir_progress(true, impl, nir_metadata_none);
+
+   /* Flush all shader_out stores (gl_Position + varyings) together in the exit
+    * block after the conditional viewport remap so pan_nir_lower_noperspective_vs
+    * sees every varying store in the same block as the gl_Position store. */
+   NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries, impl, nir_var_shader_out);
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   NIR_PASS(_, nir, nir_split_var_copies);
+   return true;
+}
+#endif
+
 static bool
 panvk_nir_lower_viewport_scissor_fs(nir_shader *nir)
 {
    nir_variable *in =
-      nir_variable_create(nir, nir_var_shader_in, glsl_uint_type(), "panvk_viewport_index");
-   in->data.location = PANVK_GS_VIEWPORT_INDEX_SLOT;
-   in->data.interpolation = INTERP_MODE_FLAT;
+      nir_find_variable_with_location(nir, nir_var_shader_in, VARYING_SLOT_VIEWPORT);
+   if (in) {
+      in->data.location = PANVK_GS_VIEWPORT_INDEX_SLOT;
+      in->data.interpolation = INTERP_MODE_FLAT;
+   } else {
+      in = nir_variable_create(nir, nir_var_shader_in, glsl_uint_type(), "panvk_viewport_index");
+      in->data.location = PANVK_GS_VIEWPORT_INDEX_SLOT;
+      in->data.interpolation = INTERP_MODE_FLAT;
+   }
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_builder b = nir_builder_at(nir_before_impl(impl));
@@ -2465,6 +2566,12 @@ panvk_compile_shader(struct panvk_device *dev,
          NIR_PASS(_, info->nir, nir_lower_var_copies);
          NIR_PASS(_, info->nir, panvk_nir_lower_cull_vs, clip_count);
       }
+#if PAN_ARCH >= 10
+      const bool vs_writes_viewport =
+         !feeds_emulation && panvk_nir_lower_viewport_index_vs(info->nir);
+#else
+      const bool vs_writes_viewport = false;
+#endif
 #if PAN_ARCH >= 9
       /* Polygon modes, and transform feedback with no geometry or tess stage after the vertex
        * shader (captured by panvk_per_arch(xfb_passthrough_gs)): the emulation variant first
@@ -2487,6 +2594,7 @@ panvk_compile_shader(struct panvk_device *dev,
          /* v9+: the vertex shader of a geometry shader pipeline feeds no fragment shader. */
          variant->gs.vs_clip_count = PAN_ARCH >= 9 && feeds_emulation ? 0 : clip_count;
          variant->gs.vs_cull_count = PAN_ARCH >= 9 && feeds_emulation ? 0 : cull_count;
+         variant->gs.writes_viewport = vs_writes_viewport;
          if (xfb_pt) {
             variant->gs.vs_xfb_size = nir_xfb_info_size(info->nir->xfb_info->output_count);
             memcpy(variant->gs.vs_xfb_info, info->nir->xfb_info, variant->gs.vs_xfb_size);
@@ -3151,6 +3259,8 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                pan_varying_layout_require_layout(vs_varying_layout);
                prev_clip_count = variant->gs.vs_clip_count;
                prev_cull_count = variant->gs.vs_cull_count;
+               if (!prev_emulated && variant->gs.writes_viewport)
+                  prev_gs_viewport = true;
                break;
             }
          }

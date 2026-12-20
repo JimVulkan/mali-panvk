@@ -398,8 +398,12 @@ static inline bool
 panvk_multi_viewport(const struct panvk_cmd_graphics_state *state,
                      const struct vk_viewport_state *vp)
 {
-   return vp->viewport_count > 1 && state->gs.app_shader &&
-          panvk_shader_only_variant(state->gs.app_shader)->gs.writes_viewport;
+   if (vp->viewport_count <= 1)
+      return false;
+   if (state->gs.app_shader)
+      return panvk_shader_only_variant(state->gs.app_shader)->gs.writes_viewport;
+   return state->vs.shader &&
+          panvk_shader_hw_variant(state->vs.shader)->gs.writes_viewport;
 }
 
 /* The box of viewport 0, clipped by its scissor when `scissored`, or the union of every
