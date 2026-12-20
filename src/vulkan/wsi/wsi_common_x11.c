@@ -2540,9 +2540,13 @@ x11_manage_present_queue(void *state)
 
       VkPresentModeKHR present_mode = chain->images[image_index].present_mode;
 
-      /* Not necessary to block when we have explicit sync */
+      /* Not necessary to block when we have explicit sync.
+       * On native X11 (e.g. Termux:X11), the server may copy imported dma-bufs
+       * on the CPU without waiting on implicit fences, so wait for the GPU
+       * fence in every present mode without altering swapchain image count. */
       bool need_fence_wait =
-            x11_needs_wait_for_fences(chain->base.wsi, wsi_conn, present_mode) &&
+            (!wsi_conn->is_xwayland ||
+             x11_needs_wait_for_fences(chain->base.wsi, wsi_conn, present_mode)) &&
             !chain->base.image_info.explicit_sync;
 
       bool need_timing_fence_wait = x11_swapchain_present_timing_is_out_of_order_completion(
