@@ -204,6 +204,10 @@ wsi_signal_dma_buf_from_semaphore(const struct wsi_swapchain *chain,
    if (result != VK_SUCCESS)
       return result;
 
+   /* Per Vulkan spec, an already-signaled SYNC_FD semaphore exports fd = -1. */
+   if (sync_file_fd < 0)
+      return VK_SUCCESS;
+
    result = wsi_dma_buf_import_sync_file(image->dma_buf_fd, sync_file_fd);
    close(sync_file_fd);
    return result;
