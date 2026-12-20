@@ -886,7 +886,7 @@ bi_lower_vector(bi_context *ctx, unsigned first_reg)
             src.offset = i;
             bi_mov_i32_to(&b, I->dest[i], src);
 
-            if (I->dest[i].value < first_reg)
+            if (I->dest[i].value < first_reg && src.value < first_reg)
                remap[I->dest[i].value] = src;
          }
 
@@ -1303,7 +1303,9 @@ bi_out_of_ssa(bi_context *ctx)
 
             bi_foreach_src(prop, s) {
                if (bi_is_equiv(prop->src[s], I->dest[0])) {
-                  bi_replace_src(prop, s, reg);
+                  bi_index repl = reg;
+                  repl.offset += prop->src[s].offset;
+                  bi_replace_src(prop, s, repl);
                }
             }
          }
@@ -1340,6 +1342,8 @@ bi_out_of_ssa(bi_context *ctx)
             continue;
          if (mov->src[0].value >= first_reg)
             continue;
+         if (mov->dest[0].offset || mov->src[0].offset)
+            continue;
          if (BITSET_TEST(multiple_uses, mov->src[0].value))
             continue;
 
@@ -1360,8 +1364,10 @@ bi_out_of_ssa(bi_context *ctx)
 
             bi_foreach_dest(I, d) {
                /* Bail: write-after-write */
-               if (bi_is_equiv(I->dest[d], mov->dest[0]))
+               if (bi_is_equiv(I->dest[d], mov->dest[0])) {
+                  bail = true;
                   break;
+               }
 
                if (!bi_is_equiv(I->dest[d], mov->src[0]))
                   continue;
@@ -1372,7 +1378,7 @@ bi_out_of_ssa(bi_context *ctx)
                break;
             }
 
-            if (found)
+            if (bail || found)
                break;
          }
 
