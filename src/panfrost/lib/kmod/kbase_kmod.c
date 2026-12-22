@@ -310,8 +310,9 @@ struct kbase_kmod_bo {
    struct pan_kmod_bo base;
    uint64_t gpu_va;
    /* The mapping that FIXES gpu_va for an ordinary (SAME_VA) allocation, and whose lifetime is
-    * the allocation's. NULL for an executable one, whose address comes from the kernel. */
+    * the allocation's. NULL for one in the exec zone, whose address comes from the kernel. */
    void *anchor;
+   /* Allocated in the exec zone (not every executable BO is: see kbase_kmod_bo_alloc). */
    bool exec;
    /* PAN_KMOD_BO_FLAG_KBASE_PLACEABLE: the dma-buf behind the BO, which CPU mappings map. */
    bool placeable;
@@ -541,8 +542,15 @@ kbase_kmod_dev_create(int fd, uint32_t flags, const struct pan_kmod_allocator *a
       /* Reserve the executable VA zone. Without this, an allocation asking for GPU_EX is
        * silently downgraded to SAME_VA and returns a cookie instead of an address -- silently,
        * because nothing fails: the allocation succeeds and only the address is wrong. Not fatal
-       * if the kernel refuses it; shader BOs then just live in the ordinary zone. */
+       * if the kernel refuses it; shader BOs then live in the ordinary zone, where a blend shader
+       * can land in another 4 GB window than its fragment shader. A blend descriptor holds only
+       * the low 32 bits of the address, so the GPU then jumps to an unmapped one (0xc2).
+       *
+       * It must come before MEM_JIT_INIT: once JIT is initialised, kbase r32p1 refuses it with
+       * EPERM (measured on the Mali-G610; in this order both succeed). */
       struct kbase_ioctl_mem_exec_init ei = {.va_pages = KBASE_EXEC_ZONE_PAGES};
+      if (pan_kmod_ioctl(fd, KBASE_IOCTL_MEM_EXEC_INIT, &ei))
+         mesa_logw("kbase: MEM_EXEC_INIT failed (err=%d); executable BOs will be SAME_VA", errno);
 
       /* CSF: the kernel's own allocations for this context (tiler heap contexts and chunks)
        * come from the CUSTOM_VA zone, which a 64-bit context only has once JIT is initialised:
@@ -557,8 +565,6 @@ kbase_kmod_dev_create(int fd, uint32_t flags, const struct pan_kmod_allocator *a
          if (pan_kmod_ioctl(fd, KBASE_IOCTL_MEM_JIT_INIT, &jit))
             mesa_logw("kbase: MEM_JIT_INIT failed (err=%d); no tiler heap", errno);
       }
-      if (pan_kmod_ioctl(fd, KBASE_IOCTL_MEM_EXEC_INIT, &ei))
-         mesa_logw("kbase: MEM_EXEC_INIT failed (err=%d); executable BOs will be SAME_VA", errno);
    }
 
    const struct pan_kmod_driver drv_info = {
@@ -741,10 +747,15 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
       return NULL;
    }
 
-   bo->exec = exec;
+   /* Whether the address came from the exec zone. A kernel that refused MEM_EXEC_INIT gives an
+    * executable allocation a SAME_VA cookie like any other, and says so in the flags: taken for
+    * the address, the first shader the GPU fetched was a translation fault (0xc1 at 0x41000, the
+    * second cookie; measured on the Mali-G610, kbase r32p1). */
+   const bool exec_zone = exec && !(req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP));
+   bo->exec = exec_zone;
    bo->anchor = NULL;
 
-   if (exec) {
+   if (exec_zone) {
       /* The exec zone hands back the address itself. Leave the mapping to whoever wants one:
        * this zone allows only a single mmap, so taking an anchor here would spend it. */
       bo->gpu_va = req.out.gpu_va;
@@ -2500,6 +2511,11 @@ struct kbase_ioctl_cs_tiler_heap_term {
    _IOW(KBASE_IOCTL_TYPE, 43, struct kbase_ioctl_cs_queue_group_term)
 #define KBASE_IOCTL_CS_TILER_HEAP_INIT                                                            \
    _IOWR(KBASE_IOCTL_TYPE, 48, union kbase_ioctl_cs_tiler_heap_init)
+/* Older kbase has no buf_desc_va: the first 16 bytes of the same struct, at the same number. The
+ * size is part of the command, so the 24-byte one is ENOTTY there (measured on a Redmi K50,
+ * Mali-G610, kbase r32p1). */
+#define KBASE_IOCTL_CS_TILER_HEAP_INIT_16                                                         \
+   _IOC(_IOC_READ | _IOC_WRITE, KBASE_IOCTL_TYPE, 48, 16)
 #define KBASE_IOCTL_CS_TILER_HEAP_TERM                                                            \
    _IOW(KBASE_IOCTL_TYPE, 49, struct kbase_ioctl_cs_tiler_heap_term)
 #define KBASE_IOCTL_CS_GET_GLB_IFACE                                                              \
@@ -3101,7 +3117,25 @@ pan_kmod_kbase_csf_tiler_heap_create(struct pan_kmod_dev *dev, uint32_t chunk_si
          .target_in_flight = target_in_flight,
       },
    };
-   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_TILER_HEAP_INIT, &req)) {
+   /* As the queue group's layouts: the one this kernel takes, found on the first ENOTTY. */
+   static const unsigned long heap_init_cmds[] = {
+      KBASE_IOCTL_CS_TILER_HEAP_INIT,
+      KBASE_IOCTL_CS_TILER_HEAP_INIT_16,
+   };
+   static unsigned heap_init_cmd;
+   int ret = -1;
+   for (unsigned i = p_atomic_read(&heap_init_cmd); i < ARRAY_SIZE(heap_init_cmds); i++) {
+      const union kbase_ioctl_cs_tiler_heap_init in = req;
+      ret = pan_kmod_ioctl(dev->fd, heap_init_cmds[i], &req);
+      if (!ret) {
+         p_atomic_set(&heap_init_cmd, i);
+         break;
+      }
+      if (errno != ENOTTY)
+         break;
+      req = in;
+   }
+   if (ret) {
       mesa_loge("kbase: CS_TILER_HEAP_INIT failed (err=%d)", errno);
       return false;
    }
@@ -3218,6 +3252,10 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
       kbase_csf_emit(r, cs_ins(CS_OP_CALL, (A << 40) | (V << 32)));
    }
 
+   /* Every scoreboard slot the queues have, and no more: CS_FEATURES says how many (16 on the
+    * G720, 8 on the G610). A WAIT that names one that does not exist is CS_INSTR_INVALID
+    * (exception 0x49, measured on the G610 with 0xffff). */
+   const uint64_t all_sb = (uint64_t)BITFIELD_MASK(kdev->csif.scoreboard_slot_count) << 16;
    struct kbase_csf_sub sub = {.mask = mask, .done = done, .data = data};
    u_foreach_bit(q, mask) {
       struct kbase_csf_ring *r = &g->ring[q];
@@ -3228,8 +3266,8 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
          return 0;
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, V << 48));
       kbase_csf_emit(r, cs_ins(CS_OP_FLUSH_CACHE2,
-                               (V << 40) | (0xffffull << 16) | (1u << 4) | 1u)); /* clean */
-      kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 0xffffull << 16));
+                               (V << 40) | all_sb | (1u << 4) | 1u)); /* clean */
+      kbase_csf_emit(r, cs_ins(CS_OP_WAIT, all_sb));
       kbase_csf_emit(r, cs_ins(CS_OP_ERROR_BARRIER, 0));
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + q * 64)));
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (V << 48) | 1));

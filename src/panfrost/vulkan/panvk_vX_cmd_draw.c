@@ -1041,7 +1041,10 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
 
    }
 
-   if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP))
+   /* The conversions are of the bound attachments' formats, which each render pass sets anew,
+    * while the map can stay the same across passes. */
+   if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP) ||
+       gfx_state_dirty(cmdbuf, RENDER_STATE))
       prepare_iam_sysvals(cmdbuf, dirty_sysvals);
 
    prepare_gs_viewports(cmdbuf, dirty_sysvals);

@@ -2335,6 +2335,32 @@ panvk_vs_xfb_passthrough(const nir_shader *nir)
           panvk_gs_xfb_table(nir->xfb_info, table) > 0;
 }
 
+#if PAN_ARCH >= 9
+/* Attribute descriptors the fragment shader's varying loads need at the start of the driver set.
+ * LD_VAR_BUF[_IMM] needs none, but has a fixed-size offset: when a varying lies past it, or the
+ * vertex shader's layout is not known (a fragment shader compiled on its own), the load falls
+ * back to LD_VAR[_IMM] (see pan_nir_lower_fs_inputs).
+ * TODO: We could only emit descriptors that overflow the offset, saving a bit of space. */
+static uint32_t
+fs_varying_attr_desc_count(const nir_shader *nir,
+                           const struct pan_varying_layout *vs_varying_layout)
+{
+   if (!vs_varying_layout)
+      return nir->num_inputs;
+
+   nir_foreach_shader_in_variable(var, nir) {
+      const unsigned slots = glsl_count_attribute_slots(var->type, false);
+      for (unsigned s = 0; s < slots; s++) {
+         const struct pan_varying_slot *slot =
+            pan_varying_layout_find_slot(vs_varying_layout, var->data.location + s);
+         if (slot && slot->offset >= pan_ld_var_buf_off_size(PAN_ARCH))
+            return nir->num_inputs;
+      }
+   }
+   return 0;
+}
+#endif
+
 static VkResult
 panvk_compile_shader(struct panvk_device *dev,
                      struct vk_shader_compile_info *info,
@@ -2631,6 +2657,13 @@ panvk_compile_shader(struct panvk_device *dev,
       /* VS (if known) decides the memory layout */
       inputs.varying_layout = vs_varying_layout;
 
+#if PAN_ARCH >= 9
+      /* Before the descriptor lowering: the dummy sampler and the dynamic buffers follow these
+       * descriptors in the driver set, and their handles are baked into the shader there. */
+      shader->desc_info.fs_varying_attr_desc_count =
+         fs_varying_attr_desc_count(nir, vs_varying_layout);
+#endif
+
       panvk_lower_nir(dev, nir, info->set_layout_count, info->set_layouts,
                       info->robustness, state, &shader->desc_info, false);
 
@@ -2657,15 +2690,9 @@ panvk_compile_shader(struct panvk_device *dev,
          return result;
       }
 
-      #if PAN_ARCH >= 9
-      /* LD_VAR_BUF[_IMM] has a fixed-size offset, when shaders overflow
-       * that they fall back to LD_VAR[_IMM] and require descriptors.
-       * TODO: We could only emit descriptors that overflow the offset,
-       *       saving a bit of space.
-       */
-      shader->desc_info.fs_varying_attr_desc_count =
-         variant->info.bifrost.uses_ld_var ? nir->num_inputs : 0;
-      #endif
+#if PAN_ARCH >= 9
+      assert(!variant->info.bifrost.uses_ld_var || shader->desc_info.fs_varying_attr_desc_count);
+#endif
 
       break;
    }
