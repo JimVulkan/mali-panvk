@@ -3241,6 +3241,10 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
       kbase_csf_emit(r, cs_ins(CS_OP_CALL, (A << 40) | (V << 32)));
    }
 
+   /* Every scoreboard slot the queues have, and no more: CS_FEATURES says how many (16 on the
+    * G720, 8 on the G610). A WAIT that names one that does not exist is CS_INSTR_INVALID
+    * (exception 0x49, measured on the G610 with 0xffff). */
+   const uint64_t all_sb = (uint64_t)BITFIELD_MASK(kdev->csif.scoreboard_slot_count) << 16;
    struct kbase_csf_sub sub = {.mask = mask, .done = done, .data = data};
    u_foreach_bit(q, mask) {
       struct kbase_csf_ring *r = &g->ring[q];
@@ -3251,8 +3255,8 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
          return 0;
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, V << 48));
       kbase_csf_emit(r, cs_ins(CS_OP_FLUSH_CACHE2,
-                               (V << 40) | (0xffffull << 16) | (1u << 4) | 1u)); /* clean */
-      kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 0xffffull << 16));
+                               (V << 40) | all_sb | (1u << 4) | 1u)); /* clean */
+      kbase_csf_emit(r, cs_ins(CS_OP_WAIT, all_sb));
       kbase_csf_emit(r, cs_ins(CS_OP_ERROR_BARRIER, 0));
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + q * 64)));
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (V << 48) | 1));
