@@ -310,8 +310,9 @@ struct kbase_kmod_bo {
    struct pan_kmod_bo base;
    uint64_t gpu_va;
    /* The mapping that FIXES gpu_va for an ordinary (SAME_VA) allocation, and whose lifetime is
-    * the allocation's. NULL for an executable one, whose address comes from the kernel. */
+    * the allocation's. NULL for one in the exec zone, whose address comes from the kernel. */
    void *anchor;
+   /* Allocated in the exec zone (not every executable BO is: see kbase_kmod_bo_alloc). */
    bool exec;
    /* PAN_KMOD_BO_FLAG_KBASE_PLACEABLE: the dma-buf behind the BO, which CPU mappings map. */
    bool placeable;
@@ -741,10 +742,15 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
       return NULL;
    }
 
-   bo->exec = exec;
+   /* Whether the address came from the exec zone. A kernel that refused MEM_EXEC_INIT gives an
+    * executable allocation a SAME_VA cookie like any other, and says so in the flags: taken for
+    * the address, the first shader the GPU fetched was a translation fault (0xc1 at 0x41000, the
+    * second cookie; measured on the Mali-G610, kbase r32p1). */
+   const bool exec_zone = exec && !(req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP));
+   bo->exec = exec_zone;
    bo->anchor = NULL;
 
-   if (exec) {
+   if (exec_zone) {
       /* The exec zone hands back the address itself. Leave the mapping to whoever wants one:
        * this zone allows only a single mmap, so taking an anchor here would spend it. */
       bo->gpu_va = req.out.gpu_va;
