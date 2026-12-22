@@ -242,8 +242,9 @@ static const struct arm_hnd_layout arm_hnd_layouts[] = {
    {15, 2, 3, 4}, /* Exynos */
    {21, 2, 3, 4}, /* MediaTek */
    {16, 1, 2, 3}, /* MediaTek, Android 17 */
+   {17, 2, 3, 4}, /* MediaTek, Android 13 (Redmi K50, MT6895) */
 };
-enum { ARM_HND_EXYNOS, ARM_HND_MTK, ARM_HND_MTK2 };
+enum { ARM_HND_EXYNOS, ARM_HND_MTK, ARM_HND_MTK2, ARM_HND_MTK3 };
 /* The u64 alloc format (HAL format low, AFBC and other layout bits from 32) sits 5 ints before
  * plane_info on both: magic+10 on Exynos, magic+16 on MediaTek. */
 #define ARM_HND_ALLOC_FORMAT_BACK 5
@@ -276,6 +277,12 @@ enum { ARM_HND_EXYNOS, ARM_HND_MTK, ARM_HND_MTK2 };
  * at 32x16 to 1920x1080. CPU-usage buffers have alloc format 0. */
 #define ARM_MTK2_AFBC_16X16_BITS 0x0c410000u
 #define ARM_MTK2_AFBC_32X8_BITS  0x0c310000u
+/* MediaTek's allocator on Android 13 (Redmi K50, Mali-G610): alloc format 0x621_<hal> (usage
+ * 0x300) is 16x16 tiled, YUV transform, sparse; 0x619_<hal> (usage 0xb00) is 32x8 split, YUV
+ * transform, sparse: the modifiers its IMapper reports for them. Checked pixel for pixel in both
+ * directions against the vendor Vulkan driver at 64x64 to 1170x2532, RGBA and RGBX 8888. */
+#define ARM_MTK3_AFBC_16X16_BITS 0x621u
+#define ARM_MTK3_AFBC_32X8_BITS  0x619u
 
 /* Returns -ENOENT when the handle is not an ARM gralloc handle. */
 static int
@@ -392,7 +399,13 @@ arm_gralloc_get_buffer_info(struct u_gralloc_buffer_handle *hnd,
                             (format == HAL_PIXEL_FORMAT_RGBA_8888 ||
                              format == HAL_PIXEL_FORMAT_RGBX_8888 ||
                              format == HAL_PIXEL_FORMAT_BGRA_8888);
-      if (!mtk_afbc && !exy_afbc) {
+      const bool mtk3_afbc = layout == ARM_HND_MTK3 &&
+                             ((alloc_format >> 32) == ARM_MTK3_AFBC_16X16_BITS ||
+                              (alloc_format >> 32) == ARM_MTK3_AFBC_32X8_BITS) &&
+                             alloc_hal == (uint32_t)format &&
+                             (format == HAL_PIXEL_FORMAT_RGBA_8888 ||
+                              format == HAL_PIXEL_FORMAT_RGBX_8888);
+      if (!mtk_afbc && !exy_afbc && !mtk3_afbc) {
          mesa_loge("ARM gralloc: AFBC buffer (alloc format 0x%" PRIx64 ") is not handled",
                    alloc_format);
          return -EINVAL;
@@ -402,6 +415,14 @@ arm_gralloc_get_buffer_info(struct u_gralloc_buffer_handle *hnd,
                                             AFBC_FORMAT_MOD_TILED | AFBC_FORMAT_MOD_YTR |
                                             AFBC_FORMAT_MOD_SPARSE);
          stored_format = alloc_hal;
+      } else if (mtk3_afbc) {
+         modifier = (alloc_format >> 32) == ARM_MTK3_AFBC_16X16_BITS
+                       ? DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
+                                                 AFBC_FORMAT_MOD_TILED | AFBC_FORMAT_MOD_YTR |
+                                                 AFBC_FORMAT_MOD_SPARSE)
+                       : DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 |
+                                                 AFBC_FORMAT_MOD_YTR | AFBC_FORMAT_MOD_SPLIT |
+                                                 AFBC_FORMAT_MOD_SPARSE);
       } else {
          modifier = DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
                                             AFBC_FORMAT_MOD_SPARSE);
