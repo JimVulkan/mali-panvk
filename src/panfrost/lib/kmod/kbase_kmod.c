@@ -2500,6 +2500,11 @@ struct kbase_ioctl_cs_tiler_heap_term {
    _IOW(KBASE_IOCTL_TYPE, 43, struct kbase_ioctl_cs_queue_group_term)
 #define KBASE_IOCTL_CS_TILER_HEAP_INIT                                                            \
    _IOWR(KBASE_IOCTL_TYPE, 48, union kbase_ioctl_cs_tiler_heap_init)
+/* Older kbase has no buf_desc_va: the first 16 bytes of the same struct, at the same number. The
+ * size is part of the command, so the 24-byte one is ENOTTY there (measured on a Redmi K50,
+ * Mali-G610, kbase r32p1). */
+#define KBASE_IOCTL_CS_TILER_HEAP_INIT_16                                                         \
+   _IOC(_IOC_READ | _IOC_WRITE, KBASE_IOCTL_TYPE, 48, 16)
 #define KBASE_IOCTL_CS_TILER_HEAP_TERM                                                            \
    _IOW(KBASE_IOCTL_TYPE, 49, struct kbase_ioctl_cs_tiler_heap_term)
 #define KBASE_IOCTL_CS_GET_GLB_IFACE                                                              \
@@ -3101,7 +3106,25 @@ pan_kmod_kbase_csf_tiler_heap_create(struct pan_kmod_dev *dev, uint32_t chunk_si
          .target_in_flight = target_in_flight,
       },
    };
-   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_TILER_HEAP_INIT, &req)) {
+   /* As the queue group's layouts: the one this kernel takes, found on the first ENOTTY. */
+   static const unsigned long heap_init_cmds[] = {
+      KBASE_IOCTL_CS_TILER_HEAP_INIT,
+      KBASE_IOCTL_CS_TILER_HEAP_INIT_16,
+   };
+   static unsigned heap_init_cmd;
+   int ret = -1;
+   for (unsigned i = p_atomic_read(&heap_init_cmd); i < ARRAY_SIZE(heap_init_cmds); i++) {
+      const union kbase_ioctl_cs_tiler_heap_init in = req;
+      ret = pan_kmod_ioctl(dev->fd, heap_init_cmds[i], &req);
+      if (!ret) {
+         p_atomic_set(&heap_init_cmd, i);
+         break;
+      }
+      if (errno != ENOTTY)
+         break;
+      req = in;
+   }
+   if (ret) {
       mesa_loge("kbase: CS_TILER_HEAP_INIT failed (err=%d)", errno);
       return false;
    }
