@@ -542,8 +542,15 @@ kbase_kmod_dev_create(int fd, uint32_t flags, const struct pan_kmod_allocator *a
       /* Reserve the executable VA zone. Without this, an allocation asking for GPU_EX is
        * silently downgraded to SAME_VA and returns a cookie instead of an address -- silently,
        * because nothing fails: the allocation succeeds and only the address is wrong. Not fatal
-       * if the kernel refuses it; shader BOs then just live in the ordinary zone. */
+       * if the kernel refuses it; shader BOs then live in the ordinary zone, where a blend shader
+       * can land in another 4 GB window than its fragment shader. A blend descriptor holds only
+       * the low 32 bits of the address, so the GPU then jumps to an unmapped one (0xc2).
+       *
+       * It must come before MEM_JIT_INIT: once JIT is initialised, kbase r32p1 refuses it with
+       * EPERM (measured on the Mali-G610; in this order both succeed). */
       struct kbase_ioctl_mem_exec_init ei = {.va_pages = KBASE_EXEC_ZONE_PAGES};
+      if (pan_kmod_ioctl(fd, KBASE_IOCTL_MEM_EXEC_INIT, &ei))
+         mesa_logw("kbase: MEM_EXEC_INIT failed (err=%d); executable BOs will be SAME_VA", errno);
 
       /* CSF: the kernel's own allocations for this context (tiler heap contexts and chunks)
        * come from the CUSTOM_VA zone, which a 64-bit context only has once JIT is initialised:
@@ -558,8 +565,6 @@ kbase_kmod_dev_create(int fd, uint32_t flags, const struct pan_kmod_allocator *a
          if (pan_kmod_ioctl(fd, KBASE_IOCTL_MEM_JIT_INIT, &jit))
             mesa_logw("kbase: MEM_JIT_INIT failed (err=%d); no tiler heap", errno);
       }
-      if (pan_kmod_ioctl(fd, KBASE_IOCTL_MEM_EXEC_INIT, &ei))
-         mesa_logw("kbase: MEM_EXEC_INIT failed (err=%d); executable BOs will be SAME_VA", errno);
    }
 
    const struct pan_kmod_driver drv_info = {
