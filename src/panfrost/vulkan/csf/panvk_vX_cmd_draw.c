@@ -918,9 +918,10 @@ prepare_vp(struct panvk_cmd_buffer *cmdbuf)
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
    const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
-   /* A geometry shader writing gl_ViewportIndex widens both boxes to every viewport
+   /* A vertex or geometry shader writing gl_ViewportIndex widens both boxes to every viewport
     * (panvk_multi_viewport). */
    const bool multi_dirty = gfx_state_dirty(cmdbuf, GS) ||
+                            gfx_state_dirty(cmdbuf, VS) ||
                             dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORT_COUNT) ||
                             dyn_gfx_state_dirty(cmdbuf, VP_SCISSOR_COUNT);
 
@@ -989,9 +990,10 @@ prepare_vp(struct panvk_cmd_buffer *cmdbuf)
    struct cs_builder *b =
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
    const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
-   /* A geometry shader writing gl_ViewportIndex widens the box to every viewport
+   /* A vertex or geometry shader writing gl_ViewportIndex widens the box to every viewport
     * (panvk_multi_viewport). */
    const bool multi_dirty = gfx_state_dirty(cmdbuf, GS) ||
+                            gfx_state_dirty(cmdbuf, VS) ||
                             dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORT_COUNT) ||
                             dyn_gfx_state_dirty(cmdbuf, VP_SCISSOR_COUNT);
 
@@ -3805,13 +3807,20 @@ enum gs_emulation {
    GS_EMULATION_XFB,
 };
 
+/* Scratch memory that indirect geometry shader draws may reserve to go past
+ * PANVK_GS_INDIRECT_MAX_PRIMS primitives: per vkCmdDraw*Indirect* call, and in total per command
+ * buffer. */
+#define GS_INDIRECT_CALL_BUDGET   (48ull << 20)
+#define GS_INDIRECT_CMDBUF_BUDGET (256ull << 20)
+
 /* An indirect draw: one of the indirect buffer's draws (draw->indirect.draw_count is 1, `index`
- * is its place against the count buffer). Its size is only known on the GPU, so the emulation is
- * sized for PANVK_GS_INDIRECT_MAX_PRIMS input primitives and panlib_gs_indirect_setup cuts the
- * draw to that. */
+ * is its place against the count buffer, `draw_count` how many there are). Its size is only known
+ * on the GPU, so the emulation is sized for as many input primitives as its share of the scratch
+ * budget holds, at least PANVK_GS_INDIRECT_MAX_PRIMS, and panlib_gs_indirect_setup cuts the draw
+ * to that. */
 static void
 gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
-        enum gs_emulation mode, uint32_t index)
+        enum gs_emulation mode, uint32_t index, uint32_t draw_count)
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    const struct vk_rasterization_state *rs = &cmdbuf->vk.dynamic_graphics_state.rs;
@@ -3843,7 +3852,31 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
       return;
 
    const uint32_t vpp = MAX2(gs->gs.input_verts_per_prim, 1);
-   const uint32_t max_vertices = PANVK_GS_INDIRECT_MAX_PRIMS * vpp + vpp;
+   uint32_t indirect_max_prims = PANVK_GS_INDIRECT_MAX_PRIMS;
+   if (draw->indirect.buffer_dev_addr) {
+      /* What one input primitive costs: twice its vertex records (see `inst` below), its share of
+       * the list primitive restart is unrolled into, the emulation's outputs, and the transform
+       * feedback staging. */
+      const uint64_t out_v = (uint64_t)gs->gs.invocations * gs->gs.max_output_verts;
+      const uint64_t out_i =
+         (uint64_t)gs->gs.invocations * gs->gs.max_output_prims * gs->gs.output_verts_per_prim;
+      uint64_t prim_bytes = 2ull * vpp * (16 + vs->gs.rec_stride) + vpp * 4 +
+                            out_v * (16 + out_rec->gs.rec_stride) + out_i * 4;
+      if (cmdbuf->state.gfx.xfb.active && gs->gs.xfb_dwords) {
+         const unsigned nstreams = MAX2(util_last_bit(gs->gs.stream_mask), 1);
+         prim_bytes += nstreams * (gs->gs.invocations * 4 + out_v * gs->gs.xfb_dwords * 4) +
+                       (nstreams - 1) * out_i * 4;
+      }
+
+      const uint64_t used = cmdbuf->state.gs_indirect_scratch;
+      const uint64_t left =
+         used < GS_INDIRECT_CMDBUF_BUDGET ? GS_INDIRECT_CMDBUF_BUDGET - used : 0;
+      const uint64_t budget = MIN2(GS_INDIRECT_CALL_BUDGET / MAX2(draw_count, 1), left);
+      indirect_max_prims =
+         CLAMP(budget / prim_bytes, (uint64_t)PANVK_GS_INDIRECT_MAX_PRIMS, (uint64_t)262144);
+      cmdbuf->state.gs_indirect_scratch = used + indirect_max_prims * prim_bytes;
+   }
+   const uint32_t max_vertices = indirect_max_prims * vpp + vpp;
    const uint32_t index_records =
       draw->index.index_size ? gs_index_records(cmdbuf, draw) : 0;
 
@@ -3856,7 +3889,7 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
                         gs_topology(draw->prim) != PANVK_GS_TOPO_LIST;
    const bool direct_restart = restart && !draw->indirect.buffer_dev_addr;
    const uint32_t unroll_cap =
-      direct_restart ? gs_prims_per_instance(draw, gs) : PANVK_GS_INDIRECT_MAX_PRIMS;
+      direct_restart ? gs_prims_per_instance(draw, gs) : indirect_max_prims;
    struct panvk_draw_info unrolled;
    struct pan_ptr unroll = {0};
    uint64_t unroll_in_cmd = 0, unroll_ib = 0;
@@ -3909,9 +3942,9 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
       /* Records at the padded stride of the largest vertex job, for as many instances as twice
        * the primitive cap could need. */
       recs = pan_padded_vertex_count(indexed ? recs : max_vertices);
-      inst = MAX2(1, 2 * PANVK_GS_INDIRECT_MAX_PRIMS * vpp / recs);
+      inst = MAX2(1, 2 * indirect_max_prims * vpp / recs);
       prims_per_instance = 0;
-      in_prims = PANVK_GS_INDIRECT_MAX_PRIMS;
+      in_prims = indirect_max_prims;
       /* A direct draw with restart: every instance it has, and at most the primitives it
        * would have without restart. */
       if (direct_restart) {
@@ -4721,7 +4754,7 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
    if (mode != GS_EMULATION_NONE) {
       if (!draw.indirect.buffer_dev_addr) {
          gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-         gs_draw(cmdbuf, &draw, mode, 0);
+         gs_draw(cmdbuf, &draw, mode, 0, 1);
          return;
       }
 
@@ -4733,7 +4766,7 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
          one.indirect.draw_count = 1;
          gfx_state_set_dirty(cmdbuf, BASE_INSTANCE);
          gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-         gs_draw(cmdbuf, &one, mode, i);
+         gs_draw(cmdbuf, &one, mode, i, draw.indirect.draw_count);
       }
       return;
    }

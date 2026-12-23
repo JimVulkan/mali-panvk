@@ -799,8 +799,12 @@ prepare_gs_viewports(struct panvk_cmd_buffer *cmdbuf, BITSET_WORD *dirty_sysvals
 #endif
    uint64_t rects = 0;
 
+   const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
+   const bool writes_vp =
+      (gs && panvk_shader_only_variant(gs)->gs.writes_viewport) ||
+      (!gs && vs && panvk_shader_hw_variant(vs)->gs.writes_viewport);
    cmdbuf->state.gfx.gs.viewports = 0;
-   if (gs && panvk_shader_only_variant(gs)->gs.writes_viewport) {
+   if (writes_vp) {
       const struct vk_rasterization_state *rs = &cmdbuf->vk.dynamic_graphics_state.rs;
       const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
       struct pan_ptr mem =
