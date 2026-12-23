@@ -567,6 +567,8 @@ struct panvk_cmd_buffer {
       struct panvk_tls_state tls;
       bool contains_timestamp_queries;
       bool uses_poly_heap;
+      /* Bytes reserved for indirect geometry shader draws (gs_draw). */
+      uint64_t gs_indirect_scratch;
 
       struct panvk_cond_render_state cond_render;
    } state;
