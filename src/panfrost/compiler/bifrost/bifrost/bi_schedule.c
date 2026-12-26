@@ -806,11 +806,13 @@ bi_reads_t(bi_instr *ins, unsigned src)
    switch (ins->op) {
    case BI_OPCODE_LD_CVT:
    case BI_OPCODE_LD_TILE:
-   case BI_OPCODE_ST_CVT:
-   case BI_OPCODE_ST_TILE:
    case BI_OPCODE_TEXC:
    case BI_OPCODE_TEXC_DUAL:
       return src != 2;
+   /* The value stored is source 0, which moves the descriptor to source 3 */
+   case BI_OPCODE_ST_CVT:
+   case BI_OPCODE_ST_TILE:
+      return src != 3;
    case BI_OPCODE_BLEND:
       return src != 2 && src != 3;
 
