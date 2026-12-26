@@ -179,6 +179,12 @@ struct panvk_graphics_sysvals {
       /* PANVK_GS_MAX_VIEWPORTS x {min x, min y, max x, max y} in pixels, max exclusive: the
        * scissor of each viewport a geometry shader can name. 0 when none does. */
       aligned_u64 viewport_rects;
+      struct {
+         float min;
+         float max;
+         uint32_t enable;
+         uint32_t _pad;
+      } depth_bounds;
    } fs;
 
    struct panvk_input_attachment_info iam[INPUT_ATTACHMENT_MAP_SIZE];
@@ -465,11 +471,15 @@ struct panvk_shader_variant {
        * against it tests exactly these. */
       uint8_t vs_clip_count;
       uint8_t vs_cull_count;
-      /* Vertex shaders with transform feedback outputs: their nir_xfb_info, from which the
-       * internal pass-through geometry shader that captures them is built when no geometry or
-       * tess stage follows (panvk_per_arch(xfb_passthrough_gs)). 0 = none. */
+      /* Vertex shaders with transform feedback outputs or vertex-stage memory
+       * writes/atomics: vs_xfb_info is captured by xfb_passthrough_gs (0 = none),
+       * and vs_writes_memory routes standalone VS draws through POLY_REC compute +
+       * xfb_passthrough_gs so IDVS never re-runs or speculates side effects. */
       uint32_t vs_xfb_size;
       uint64_t vs_xfb_info[PANVK_VS_XFB_INFO_QWORDS];
+      bool vs_writes_memory;
+      bool app_writes_memory;
+      bool reads_instance_id;
       /* Geometry shaders: writes gl_ViewportIndex (see panvk_nir_lower_viewport_scissor_fs). */
       bool writes_viewport;
       /* Geometry and tess eval shaders: writes gl_Layer (see panvk_nir_lower_layer_fs). */
@@ -730,6 +740,7 @@ VkResult panvk_per_arch(create_shader)(
    struct panvk_device *dev, nir_shader *nir, struct panvk_shader **shader_out);
 
 struct panvk_shader *panvk_per_arch(polygon_mode_gs)(struct panvk_device *dev, bool points);
+struct panvk_shader *panvk_per_arch(depth_bounds_fs)(struct panvk_device *dev);
 struct panvk_shader *panvk_per_arch(xfb_passthrough_gs)(struct panvk_device *dev,
                                                         const struct panvk_shader_variant *vs,
                                                         enum mesa_prim prim);

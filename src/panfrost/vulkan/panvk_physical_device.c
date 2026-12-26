@@ -17,11 +17,13 @@
 
 #if DETECT_OS_ANDROID
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
 #include "util/disk_cache.h"
 #include "util/os_misc.h"
+#include "util/simple_mtx.h"
 #include "util/u_atomic.h"
 #include "git_sha1.h"
 
@@ -179,6 +181,33 @@ panvk_android_disk_cache_dir(void)
       }
    }
 
+   if (!dir[0]) {
+      int fd = open("/proc/self/cmdline", O_RDONLY);
+      if (fd >= 0) {
+         char pkg[256] = {0};
+         ssize_t n = read(fd, pkg, sizeof(pkg) - 1);
+         close(fd);
+         if (n > 0) {
+            pkg[n] = '\0';
+            char *colon = strchr(pkg, ':');
+            if (colon)
+               *colon = '\0';
+            if (pkg[0] && !strchr(pkg, '/')) {
+               unsigned long user_id = (unsigned long)(getuid() / 100000);
+               snprintf(dir, sizeof(dir), "/data/user/%lu/%s/cache", user_id, pkg);
+               if (access(dir, W_OK) != 0) {
+                  snprintf(dir, sizeof(dir), "/data/data/%s/cache", pkg);
+                  if (access(dir, W_OK) != 0)
+                     dir[0] = '\0';
+               }
+            }
+         }
+      }
+   }
+
+   if (!dir[0] && access("/data/local/tmp", W_OK) == 0)
+      snprintf(dir, sizeof(dir), "/data/local/tmp");
+
    disk_cache_set_default_dir(dir[0] ? dir : NULL);
 }
 #endif
@@ -287,10 +316,6 @@ get_memory_budget(dev_t rdev)
    }
 
    if (!heap_budget) {
-      /* We can't use the instance's allocator, because this object gets
-       * shared among multiple instances with different lifetimes. So
-       * let's just use standard allocators instead here.
-       */
       heap_budget = calloc(1, sizeof(*heap_budget));
       if (!heap_budget) {
          simple_mtx_unlock(&heap_budgets_mutex);
@@ -322,7 +347,6 @@ release_memory_budget(struct panvk_heap_budget *heap_budget)
    simple_mtx_unlock(&heap_budgets_mutex);
 }
 
-
 static VkResult
 get_device_heaps(struct panvk_physical_device *device,
                  struct panvk_instance *instance)
@@ -330,8 +354,16 @@ get_device_heaps(struct panvk_physical_device *device,
    int host_coherent_not_cached_idx = -1;
    int host_cached_not_coherent_idx = -1;
 
+   float heap_percent = instance->drirc.misc.heap_memory_percent;
+   if (pan_kmod_dev_is_kbase(device->kmod.dev) &&
+       heap_percent == OS_GPU_HEAP_SIZE_HEURISTIC) {
+      int64_t pct = debug_get_num_option("PANVK_KBASE_HEAP_PERCENT", 100);
+      int kbase_pct = (int)CLAMP(pct, 1, 100);
+      heap_percent = kbase_pct / 100.0f;
+   }
+
    const uint64_t heap_size =
-      os_get_gpu_heap_size(instance->drirc.misc.heap_memory_percent,
+      os_get_gpu_heap_size(heap_percent,
                            &instance->drirc.misc.heap_memory_percent);
 
    device->memory.heap_count = 1;
@@ -574,10 +606,17 @@ panvk_physical_device_init(struct panvk_physical_device *device,
    panvk_arch_dispatch(arch, get_physical_device_extensions, device, instance,
                        &supported_extensions);
 
+   device->vega_rt_fix = arch == 12 && pan_kmod_dev_is_kbase(device->kmod.dev) &&
+      debug_get_bool_option("VEGAVK_RT_FIX", true);
+   device->vega_trace = debug_get_bool_option("VEGAVK_TRACE", false);
    struct vk_features supported_features;
    panvk_arch_dispatch(arch, get_physical_device_features, instance,
                        device, &supported_features);
 
+   mesa_logi("VegaVK 1.2.6-rc1 base=eb0b689a arch=%u rt_fix=%u sparse=%u lazy=%u bind_skip=%u placed=%u",
+             arch, device->vega_rt_fix, supported_features.sparseBinding,
+             panvk_lazy_inval_enabled(), panvk_bind_skip_enabled(),
+             supported_features.memoryMapPlaced);
    struct vk_physical_device_dispatch_table dispatch_table;
    vk_physical_device_dispatch_table_from_entrypoints(
       &dispatch_table, &panvk_physical_device_entrypoints, true);
@@ -598,7 +637,8 @@ panvk_physical_device_init(struct panvk_physical_device *device,
     * import, so image AHardwareBuffers ask for a linear one. See panvk_android.c. */
    if (pan_kmod_dev_is_kbase(device->kmod.dev))
       device->vk.android_ahb_image_usage =
-         MALI_GRALLOC_USAGE_NO_AFBC | GRALLOC_USAGE_HW_COMPOSER;
+         MALI_GRALLOC_USAGE_NO_AFBC | GRALLOC_USAGE_HW_COMPOSER |
+         GRALLOC_USAGE_SW_READ_RARELY | GRALLOC_USAGE_SW_WRITE_RARELY;
 
    /* pipeline binary props rely on disk cache init state */
    panvk_arch_dispatch(arch, get_physical_device_properties, instance, device,
@@ -872,6 +912,20 @@ panvk_GetPhysicalDeviceMemoryProperties2(
          /* Set the budget at 90% of available to avoid thrashing */
          p->heapBudget[0] = vk_physical_device_heap_budget_from_system(
             &physical_device->vk, 0.9f, heap_size, used);
+
+         static int64_t headroom_mb = -1;
+         if (p_atomic_read(&headroom_mb) < 0) {
+            p_atomic_set(&headroom_mb,
+                         MAX2(debug_get_num_option(
+                                 "PANVK_MEM_BUDGET_HEADROOM_MB", 0), 0));
+         }
+         if (p_atomic_read(&headroom_mb) > 0) {
+            const uint64_t floor =
+               MIN2(heap_size, p->heapUsage[0] +
+                                  (uint64_t)p_atomic_read(&headroom_mb) *
+                                     1024 * 1024);
+            p->heapBudget[0] = MAX2(p->heapBudget[0], floor);
+         }
 
          /* From the Vulkan 1.3.278 spec:
           *
@@ -1155,6 +1209,30 @@ panvk_get_max_buffer_size(const struct panvk_physical_device *device)
    const unsigned arch = pan_arch(device->kmod.dev->props.gpu_id);
    unsigned max_desc_size = u_uintN_max(arch < 11 ? 32 : 48);
    return MIN2(max_desc_size, device->memory.max_supported_va);
+}
+
+bool
+panvk_lazy_inval_enabled(void)
+{
+   static int v = -1;
+   int cached = p_atomic_read_relaxed(&v);
+   if (unlikely(cached < 0)) {
+      cached = debug_get_bool_option("PANVK_LAZY_INVAL", false) ? 1 : 0;
+      p_atomic_set(&v, cached);
+   }
+   return cached != 0;
+}
+
+bool
+panvk_bind_skip_enabled(void)
+{
+   static int v = -1;
+   int cached = p_atomic_read_relaxed(&v);
+   if (unlikely(cached < 0)) {
+      cached = debug_get_bool_option("PANVK_BIND_SKIP", true) ? 1 : 0;
+      p_atomic_set(&v, cached);
+   }
+   return cached != 0;
 }
 
 static VkFormatFeatureFlags2

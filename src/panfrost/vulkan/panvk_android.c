@@ -449,11 +449,9 @@ panvk_GetSwapchainGrallocUsageANDROID(VkDevice device, VkFormat format,
 {
    VkResult result =
       vk_common_GetSwapchainGrallocUsageANDROID(device, format, imageUsage, grallocUsage);
-   if (result == VK_SUCCESS && panvk_android_is_kbase(device)) {
-      *grallocUsage |= MALI_GRALLOC_USAGE_NO_AFBC | GRALLOC_USAGE_HW_COMPOSER;
-      if (panvk_android_needs_cpu_read_scanout(device))
-         *grallocUsage |= PANVK_GRALLOC_USAGE_CPU_READ;
-   }
+   if (result == VK_SUCCESS && panvk_android_is_kbase(device))
+      *grallocUsage |= MALI_GRALLOC_USAGE_NO_AFBC | GRALLOC_USAGE_HW_COMPOSER |
+                       GRALLOC_USAGE_SW_READ_RARELY | GRALLOC_USAGE_SW_WRITE_RARELY;
    return result;
 }
 
@@ -469,10 +467,8 @@ panvk_GetSwapchainGrallocUsage2ANDROID(VkDevice device, VkFormat format,
       device, format, imageUsage, swapchainImageUsage, grallocConsumerUsage,
       grallocProducerUsage);
    if (result == VK_SUCCESS && panvk_android_is_kbase(device)) {
-      *grallocProducerUsage |= MALI_GRALLOC_USAGE_NO_AFBC;
-      *grallocConsumerUsage |= GRALLOC_USAGE_HW_COMPOSER;
-      if (panvk_android_needs_cpu_read_scanout(device))
-         *grallocConsumerUsage |= PANVK_GRALLOC_USAGE_CPU_READ;
+      *grallocProducerUsage |= MALI_GRALLOC_USAGE_NO_AFBC | GRALLOC_USAGE_SW_WRITE_RARELY;
+      *grallocConsumerUsage |= GRALLOC_USAGE_HW_COMPOSER | GRALLOC_USAGE_SW_READ_RARELY;
    }
    return result;
 }

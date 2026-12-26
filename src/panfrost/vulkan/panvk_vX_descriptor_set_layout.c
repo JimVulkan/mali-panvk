@@ -203,6 +203,7 @@ panvk_per_arch(CreateDescriptorSetLayout)(
    layout->desc_count = desc_idx;
    layout->dyn_buf_count = dyn_buf_idx;
    layout->dyn_ssbos = dyn_ssbos;
+   layout->immutable_sampler_count = immutable_sampler_count;
 
    struct mesa_blake3 hash_ctx;
    _mesa_blake3_init(&hash_ctx);
@@ -213,6 +214,8 @@ panvk_per_arch(CreateDescriptorSetLayout)(
                        sizeof(layout->desc_count));
    _mesa_blake3_update(&hash_ctx, &layout->dyn_buf_count,
                        sizeof(layout->dyn_buf_count));
+   _mesa_blake3_update(&hash_ctx, &layout->immutable_sampler_count,
+                       sizeof(layout->immutable_sampler_count));
 
    for (uint32_t b = 0; b < num_bindings; b++) {
       _mesa_blake3_update(&hash_ctx, &layout->bindings[b].type,
@@ -226,16 +229,24 @@ panvk_per_arch(CreateDescriptorSetLayout)(
       _mesa_blake3_update(&hash_ctx, &layout->bindings[b].samplers_per_desc,
                           sizeof(layout->bindings[b].samplers_per_desc));
 
+      bool has_immutable_samplers = layout->bindings[b].immutable_samplers != NULL;
+      _mesa_blake3_update(&hash_ctx, &has_immutable_samplers,
+                          sizeof(has_immutable_samplers));
+
       if (layout->bindings[b].immutable_samplers != NULL) {
          for (uint32_t i = 0; i < layout->bindings[b].desc_count; i++) {
             const struct panvk_sampler *sampler =
                layout->bindings[b].immutable_samplers[i];
 
-            /* We zalloc the object, so it's safe to hash the whole thing */
-            if (sampler != NULL && sampler->vk.ycbcr_conversion != NULL)
-               _mesa_blake3_update(&hash_ctx,
-                                   &sampler->vk.ycbcr_conversion->state,
-                                   sizeof(sampler->vk.ycbcr_conversion->state));
+            if (sampler != NULL) {
+               _mesa_blake3_update(&hash_ctx, &sampler->desc_count,
+                                   sizeof(sampler->desc_count));
+               /* We zalloc the object, so it's safe to hash the whole thing */
+               if (sampler->vk.ycbcr_conversion != NULL)
+                  _mesa_blake3_update(&hash_ctx,
+                                      &sampler->vk.ycbcr_conversion->state,
+                                      sizeof(sampler->vk.ycbcr_conversion->state));
+            }
          }
       }
    }

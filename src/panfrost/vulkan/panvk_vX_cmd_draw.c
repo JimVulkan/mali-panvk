@@ -9,6 +9,7 @@
 #include "panvk_cmd_buffer.h"
 #include "panvk_device_memory.h"
 #include "panvk_entrypoints.h"
+#include "panvk_physical_device.h"
 
 #include "kmod/kbase_kmod.h"
 #include "pan_desc.h"
@@ -1044,6 +1045,25 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
    if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP))
       prepare_iam_sysvals(cmdbuf, dirty_sysvals);
 
+#if PAN_ARCH >= 9
+   if (dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_BOUNDS_TEST_ENABLE) ||
+       dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_BOUNDS_TEST_BOUNDS) ||
+       gfx_state_dirty(cmdbuf, RENDER_STATE)) {
+      const struct vk_depth_stencil_state *ds =
+         &cmdbuf->vk.dynamic_graphics_state.ds;
+      const bool active =
+         (cmdbuf->state.gfx.render.bound_attachments &
+          MESA_VK_RP_ATTACHMENT_DEPTH_BIT) != 0 &&
+         ds->depth.bounds_test.enable;
+      set_gfx_sysval(cmdbuf, dirty_sysvals, fs.depth_bounds.enable,
+                     active ? 1u : 0u);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, fs.depth_bounds.min,
+                     ds->depth.bounds_test.min);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, fs.depth_bounds.max,
+                     ds->depth.bounds_test.max);
+   }
+#endif
+
    prepare_gs_viewports(cmdbuf, dirty_sysvals);
 
    const struct panvk_shader_variant *vs =
@@ -1115,6 +1135,43 @@ panvk_per_arch(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
 
    assert(firstBinding + bindingCount <= MAX_VBS);
 
+   const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   bool changed = false;
+
+   if (pStrides) {
+      for (uint32_t i = 0; i < bindingCount; i++) {
+         if (cmdbuf->vk.dynamic_graphics_state.vi_binding_strides[firstBinding + i] !=
+             pStrides[i]) {
+            changed = true;
+            break;
+         }
+      }
+   }
+
+   for (uint32_t i = 0; i < bindingCount && !changed; i++) {
+      VK_FROM_HANDLE(panvk_buffer, buffer, pBuffers[i]);
+      uint64_t addr;
+      uint64_t size;
+      if (buffer) {
+         addr = panvk_buffer_gpu_ptr(buffer, pOffsets[i]);
+         size = panvk_buffer_range(buffer, pOffsets[i],
+                                   pSizes ? pSizes[i] : VK_WHOLE_SIZE);
+      } else {
+         addr = PAN_ARCH < 9 ? dev->null_descs.zero_addr : 0;
+         size = 0;
+      }
+      if (cmdbuf->state.gfx.vb.bufs[firstBinding + i].address != addr ||
+          cmdbuf->state.gfx.vb.bufs[firstBinding + i].size != size) {
+         changed = true;
+      }
+   }
+
+   if (panvk_bind_skip_enabled() && !changed &&
+       cmdbuf->state.gfx.vb.count >= firstBinding + bindingCount)
+      return;
+
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
+
    if (pStrides) {
       vk_cmd_set_vertex_binding_strides(&cmdbuf->vk, firstBinding,
                                         bindingCount, pStrides);
@@ -1131,7 +1188,6 @@ panvk_per_arch(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
       } else {
          /* A null buffer (nullDescriptor) reads zeros. On Bifrost that is zeroed memory nothing
           * writes rather than address 0, which the attribute fetch would fault on. */
-         const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
          cmdbuf->state.gfx.vb.bufs[firstBinding + i].address =
             PAN_ARCH < 9 ? dev->null_descs.zero_addr : 0;
          cmdbuf->state.gfx.vb.bufs[firstBinding + i].size = 0;
@@ -1151,10 +1207,15 @@ panvk_per_arch(CmdBindIndexBuffer2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    VK_FROM_HANDLE(panvk_buffer, buf, buffer);
 
+   uint32_t new_size = 0;
+   uint64_t new_addr = PAN_ARCH >= 10 ? 0x1000 : 0;
+   bool new_cpu_readable = false;
+   uint8_t new_index_size = vk_index_type_to_bytes(indexType);
+
    if (buf) {
-      cmdbuf->state.gfx.ib.size = panvk_buffer_range(buf, offset, size);
-      assert(cmdbuf->state.gfx.ib.size <= UINT32_MAX);
-      cmdbuf->state.gfx.ib.dev_addr = panvk_buffer_gpu_ptr(buf, offset);
+      new_size = panvk_buffer_range(buf, offset, size);
+      assert(panvk_buffer_range(buf, offset, size) <= UINT32_MAX);
+      new_addr = panvk_buffer_gpu_ptr(buf, offset);
 
       /* Every usage through which the GPU could write the buffer. Without any of them, the
        * contents at execution time are what the CPU wrote, which a streaming index buffer has
@@ -1167,17 +1228,62 @@ panvk_per_arch(CmdBindIndexBuffer2)(VkCommandBuffer commandBuffer,
          VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
          VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT_KHR;
       struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
-      cmdbuf->state.gfx.ib.cpu_readable =
+      new_cpu_readable =
          PAN_ARCH < 10 && pan_kmod_dev_is_kbase(dev->kmod.dev) &&
-         cmdbuf->state.gfx.ib.dev_addr && !(buf->vk.usage & gpu_writes);
-   } else {
-      cmdbuf->state.gfx.ib.cpu_readable = false;
-      cmdbuf->state.gfx.ib.size = 0;
-      /* In case of NullDescriptors, we need to set a non-NULL address and rely
-       * on out-of-bounds behavior against the zero size of the buffer. Note
-       * that this only works for v10+, as v9 does not have a way to specify the
-       * index buffer size. */
-      cmdbuf->state.gfx.ib.dev_addr = PAN_ARCH >= 10 ? 0x1000 : 0;
+         new_addr && !(buf->vk.usage & gpu_writes);
    }
-   cmdbuf->state.gfx.ib.index_size = vk_index_type_to_bytes(indexType);
+
+   if (cmdbuf->state.gfx.ib.size == new_size &&
+       cmdbuf->state.gfx.ib.dev_addr == new_addr &&
+       cmdbuf->state.gfx.ib.cpu_readable == new_cpu_readable &&
+       cmdbuf->state.gfx.ib.index_size == new_index_size)
+      return;
+
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
+
+   cmdbuf->state.gfx.ib.size = new_size;
+   cmdbuf->state.gfx.ib.dev_addr = new_addr;
+   cmdbuf->state.gfx.ib.cpu_readable = new_cpu_readable;
+   cmdbuf->state.gfx.ib.index_size = new_index_size;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdDrawMultiEXT)(VkCommandBuffer commandBuffer,
+                                uint32_t drawCount,
+                                const VkMultiDrawInfoEXT *pVertexInfo,
+                                uint32_t instanceCount, uint32_t firstInstance,
+                                uint32_t stride)
+{
+   if (instanceCount == 0 || drawCount == 0)
+      return;
+
+   uint32_t i = 0;
+   vk_foreach_multi_draw(draw, i, pVertexInfo, drawCount, stride) {
+      if (draw->vertexCount > 0) {
+         panvk_per_arch(CmdDraw)(commandBuffer, draw->vertexCount,
+                                 instanceCount, draw->firstVertex,
+                                 firstInstance);
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdDrawMultiIndexedEXT)(
+   VkCommandBuffer commandBuffer, uint32_t drawCount,
+   const VkMultiDrawIndexedInfoEXT *pIndexInfo, uint32_t instanceCount,
+   uint32_t firstInstance, uint32_t stride, const int32_t *pVertexOffset)
+{
+   if (instanceCount == 0 || drawCount == 0)
+      return;
+
+   uint32_t i = 0;
+   vk_foreach_multi_draw_indexed(draw, i, pIndexInfo, drawCount, stride) {
+      if (draw->indexCount > 0) {
+         int32_t vertex_offset =
+            pVertexOffset ? *pVertexOffset : draw->vertexOffset;
+         panvk_per_arch(CmdDrawIndexed)(commandBuffer, draw->indexCount,
+                                        instanceCount, draw->firstIndex,
+                                        vertex_offset, firstInstance);
+      }
+   }
 }

@@ -18,6 +18,8 @@ panvk_per_arch(CmdResetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    VK_FROM_HANDLE(panvk_event, event, _event);
 
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
+
    /* Wrap stageMask with a VkDependencyInfo object so we can re-use
     * add_cs_deps(). */
    const VkMemoryBarrier2 barrier = {
@@ -92,6 +94,8 @@ panvk_per_arch(CmdSetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    VK_FROM_HANDLE(panvk_event, event, _event);
+
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
    struct panvk_cs_deps deps = {0};
 
    panvk_per_arch(add_cs_deps)(cmdbuf, pDependencyInfo, &deps, true);
@@ -129,6 +133,8 @@ panvk_per_arch(CmdSetEvent2)(VkCommandBuffer commandBuffer, VkEvent _event,
          panvk_per_arch(emit_barrier)(cmdbuf, transition);
       }
    }
+
+   panvk_cmd_flush_ro_inval(cmdbuf, BITFIELD_MASK(PANVK_SUBQUEUE_COUNT));
 
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
       struct cs_builder *b = panvk_get_cs_builder(cmdbuf, i);
@@ -170,6 +176,9 @@ cmd_wait_event(struct panvk_cmd_buffer *cmdbuf, struct panvk_event *event,
                const VkDependencyInfo *info)
 {
    struct panvk_cs_deps deps = {0};
+
+   cmdbuf->state.frag_ro_l1_clean = false;
+   panvk_cmd_flush_ro_inval(cmdbuf, BITFIELD_MASK(PANVK_SUBQUEUE_COUNT));
 
    panvk_per_arch(add_cs_deps)(cmdbuf, info, &deps, false);
 
@@ -259,6 +268,8 @@ panvk_per_arch(CmdWaitEvents2)(VkCommandBuffer commandBuffer,
                                const VkDependencyInfo *pDependencyInfos)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
 
    for (uint32_t i = 0; i < eventCount; i++) {
       VK_FROM_HANDLE(panvk_event, event, pEvents[i]);

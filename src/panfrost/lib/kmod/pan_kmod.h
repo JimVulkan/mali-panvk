@@ -130,6 +130,11 @@ enum pan_kmod_bo_flags {
     * the KMD to force non-coherent mappings on IO coherent setup.
     */
    PAN_KMOD_BO_FLAG_IO_COHERENT = BITFIELD_BIT(7),
+
+   /* Allocate from dma_heap so the BO supports MAP_FIXED placed mappings
+    * and dma-buf FD export on kbase.
+    */
+   PAN_KMOD_BO_FLAG_DMABUF = BITFIELD_BIT(8),
 };
 
 /* Allowed group priority flags. */

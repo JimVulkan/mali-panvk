@@ -114,6 +114,12 @@ struct panvk_rendering_state {
    /* True if the last render pass was suspended. */
    bool suspended;
 
+   /* Mask of color attachments written by draws in the current render pass,
+    * and mask of color attachments whose store subresource aliases another RT. */
+   uint8_t rt_written_mask;
+   uint8_t rt_alias_mask;
+   uint8_t rt_unsafe_mask;
+
    /* Blocks that can patch to flip the provoking vertex mode if we need to
     * emit FBDs/TDs before we know which mode the application is using */
    struct cs_maybe *maybe_set_tds_provoking_vertex;
@@ -132,6 +138,42 @@ struct panvk_rendering_state {
    struct {
       uint64_t fbds[3];
    } ir;
+#endif
+};
+
+struct panvk_draw_info {
+   struct {
+      uint64_t buffer_dev_addr;
+      uint64_t buffer_size;
+      uint32_t index_size;
+      uint32_t offset;
+      bool restart_enable;
+   } index;
+
+   struct {
+#if PAN_ARCH < 9
+      int32_t raw_offset;
+#endif
+      int32_t base;
+      uint32_t count;
+   } vertex;
+
+   struct {
+      int32_t base;
+      uint32_t count;
+   } instance;
+
+   struct {
+      uint64_t buffer_dev_addr;
+      uint64_t count_buffer_dev_addr;
+      uint32_t draw_count;
+      uint32_t stride;
+   } indirect;
+
+   enum mesa_prim prim;
+
+#if PAN_ARCH < 9
+   uint32_t layer_id;
 #endif
 };
 
@@ -254,6 +296,17 @@ struct panvk_cmd_graphics_state {
    struct {
       const struct panvk_shader *tcs;
       const struct panvk_shader *tes;
+      uint32_t arena_off;
+      bool arena_dirty;
+#if PAN_ARCH >= 10
+      struct {
+         bool active;
+         struct panvk_draw_info draw;
+         struct vk_dynamic_graphics_state dyn;
+         struct vk_vertex_input_state vi;
+         struct vk_sample_locations_state sl;
+      } coalesce;
+#endif
    } tess;
 
    /* VK_EXT_transform_feedback, captured from the geometry shader emulation. The write offsets
@@ -522,6 +575,10 @@ fs_required(const struct panvk_cmd_graphics_state *state,
    if (fs_info->outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK))
       return true;
 
+   if (PAN_ARCH >= 9 && dyn_state->ds.depth.bounds_test.enable &&
+       (state->render.bound_attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT))
+      return true;
+
    /* If depth is written and not implied we need to execute.
     * TODO: Predicate on Z/S writes being enabled */
    return (fs_info->fs.writes_depth || fs_info->fs.writes_stencil);
@@ -553,11 +610,13 @@ cached_fs_required(ASSERTED const struct panvk_cmd_graphics_state *state,
 
 #define fs_user_dirty(__cmdbuf)                                                \
    (gfx_state_dirty(cmdbuf, FS) ||                                             \
+    (!(__cmdbuf)->state.gfx.fs.shader && gfx_state_dirty(cmdbuf, RENDER_STATE)) || \
     dyn_gfx_state_dirty(cmdbuf, RS_RASTERIZER_DISCARD_ENABLE) ||               \
     dyn_gfx_state_dirty(cmdbuf, CB_ATTACHMENT_COUNT) ||                        \
     dyn_gfx_state_dirty(cmdbuf, CB_COLOR_WRITE_ENABLES) ||                     \
     dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||                             \
-    dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE))
+    dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE) ||                \
+    dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_BOUNDS_TEST_ENABLE))
 
 /* After a draw, all dirty flags are cleared except the FS dirty flag which
  * needs to be set again if the draw didn't use the fragment shader. */
@@ -590,42 +649,6 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
                                       const VkRenderingInfo *pRenderingInfo);
 
 void panvk_per_arch(cmd_select_tile_size)(struct panvk_cmd_buffer *cmdbuf);
-
-struct panvk_draw_info {
-   struct {
-      uint64_t buffer_dev_addr;
-      uint64_t buffer_size;
-      uint32_t index_size;
-      uint32_t offset;
-      bool restart_enable;
-   } index;
-
-   struct {
-#if PAN_ARCH < 9
-      int32_t raw_offset;
-#endif
-      int32_t base;
-      uint32_t count;
-   } vertex;
-
-   struct {
-      int32_t base;
-      uint32_t count;
-   } instance;
-
-   struct {
-      uint64_t buffer_dev_addr;
-      uint64_t count_buffer_dev_addr;
-      uint32_t draw_count;
-      uint32_t stride;
-   } indirect;
-
-   enum mesa_prim prim;
-
-#if PAN_ARCH < 9
-   uint32_t layer_id;
-#endif
-};
 
 #define panvk_draw_info_index(__cmdbuf, __offset) {                            \
    .buffer_dev_addr = (__cmdbuf)->state.gfx.ib.dev_addr,                       \
@@ -681,7 +704,8 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
 static inline uint32_t
 color_attachment_written_mask(
    const struct panvk_shader_variant *fs,
-   const struct vk_color_attachment_location_state *cal)
+   const struct vk_color_attachment_location_state *cal,
+   const struct vk_color_blend_state *cb)
 {
    uint32_t written_by_shader =
       (fs->info.outputs_written >> FRAG_RESULT_DATA0) & BITFIELD_MASK(8);
@@ -689,6 +713,10 @@ color_attachment_written_mask(
 
    for (uint32_t i = 0; i < MAX_RTS; i++) {
       if (cal->color_map[i] == MESA_VK_ATTACHMENT_UNUSED)
+         continue;
+
+      if (!(cb->color_write_enables & BITFIELD_BIT(i)) ||
+          !cb->attachments[i].write_mask)
          continue;
 
       uint32_t shader_rt = cal->color_map[i];
@@ -764,6 +792,14 @@ void panvk_per_arch(cmd_draw_volume)(struct vk_command_buffer *cmd,
                                      struct vk_meta_device *meta,
                                      const struct vk_meta_rect *rect,
                                      uint32_t layer_count);
+
+void panvk_per_arch(flush_tess_coalesce)(struct panvk_cmd_buffer *cmdbuf);
+#else
+static inline void
+panvk_per_arch(flush_tess_coalesce)(struct panvk_cmd_buffer *cmdbuf)
+{
+   (void)cmdbuf;
+}
 #endif
 
 #endif

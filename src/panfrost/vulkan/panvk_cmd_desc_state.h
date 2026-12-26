@@ -66,11 +66,13 @@ panvk_shader_res_table_count(struct panvk_shader_desc_state *shader_desc_state)
 struct panvk_push_set {
    struct panvk_cmd_pool_obj base;
    struct panvk_descriptor_set set;
-   struct panvk_opaque_desc descs[PANVK_MAX_PUSH_DESC_SLOTS];
+   uint32_t desc_cap;
+   struct panvk_opaque_desc descs[];
 };
 
 struct panvk_descriptor_state {
    const struct panvk_descriptor_set *sets[MAX_SETS];
+   uint32_t bound_gen[MAX_SETS];
    struct panvk_descriptor_set *push_sets[MAX_SETS];
    BITSET_DECLARE(dirty_push_sets, MAX_SETS);
 

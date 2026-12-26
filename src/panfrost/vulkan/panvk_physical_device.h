@@ -25,10 +25,8 @@
 
 #include "lib/kmod/pan_kmod.h"
 #include "util/detect_os.h"
+#include "util/list.h"
 
-/* Image array layers. The hardware takes 65536, but on Android the vendor driver reports 2048
- * and CTS allocates AHardwareBuffers with maxImageArrayLayers layers: MediaTek's gralloc grants
- * a 64x64x65536 one (1 GB), and lmkd killed the run. 2048 is what D3D11 needs. */
 #if DETECT_OS_ANDROID
 #define PANVK_MAX_ARRAY_LAYERS 2048
 #else
@@ -55,6 +53,7 @@ struct panvk_physical_device {
       struct pan_kmod_dev *dev;
    } kmod;
 
+   bool vega_rt_fix, vega_trace;
    const struct pan_model *model;
 
    union {
@@ -88,7 +87,6 @@ struct panvk_physical_device {
       uint32_t type_count;
 
       uint64_t max_supported_va;
-
       struct panvk_heap_budget *budget;
    } memory;
 
@@ -131,6 +129,9 @@ panvk_get_max_resource_size(const struct panvk_physical_device *device);
 
 VkDeviceSize
 panvk_get_max_buffer_size(const struct panvk_physical_device *device);
+
+bool panvk_lazy_inval_enabled(void);
+bool panvk_bind_skip_enabled(void);
 
 #ifdef PAN_ARCH
 void panvk_per_arch(get_physical_device_extensions)(

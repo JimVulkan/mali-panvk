@@ -116,6 +116,17 @@ panvk_AllocateMemory(VkDevice _device,
           (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
          bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
 
+      if (device->vk.enabled_features.memoryMapPlaced && !can_be_exported &&
+          (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+          (device->kmod.dev->props.supported_bo_flags &
+           PAN_KMOD_BO_FLAG_KBASE_PLACEABLE))
+         bo_flags |= PAN_KMOD_BO_FLAG_KBASE_PLACEABLE;
+
+      if (can_be_exported &&
+          (device->kmod.dev->props.supported_bo_flags &
+           PAN_KMOD_BO_FLAG_KBASE_PLACEABLE))
+         bo_flags |= PAN_KMOD_BO_FLAG_KBASE_PLACEABLE;
+
       bo_flags = panvk_device_adjust_bo_flags(device, bo_flags);
 
       /* On kbase, memory the application may map at an address of its choice has to be
@@ -343,13 +354,14 @@ panvk_MapMemory2KHR(VkDevice _device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
                           size, (unsigned)(sizeof(size_t) * 8));
    }
 
-   /* From the Vulkan 1.2.194 spec:
-    *
-    *    "memory must not be currently host mapped"
-    */
-   if (mem->addr.host)
-      return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
-                          "Memory object already mapped.");
+   if (mem->addr.host) {
+      if (pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT)
+         return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+                             "Memory object already mapped.");
+      mem->addr.map_count++;
+      *ppData = (char *)mem->addr.host + offset;
+      return VK_SUCCESS;
+   }
 
    void *host_addr = NULL;
    int map_flags = MAP_SHARED;
@@ -371,6 +383,7 @@ panvk_MapMemory2KHR(VkDevice _device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
 
    assert(!host_addr || addr == host_addr);
    mem->addr.host = addr;
+   mem->addr.map_count = 1;
    *ppData = (char *)addr + offset;
 
    return VK_SUCCESS;
@@ -382,6 +395,14 @@ panvk_UnmapMemory2KHR(VkDevice _device,
 {
    VK_FROM_HANDLE(panvk_device, device, _device);
    VK_FROM_HANDLE(panvk_device_memory, mem, pMemoryUnmapInfo->memory);
+
+   if (!mem->addr.host)
+      return VK_SUCCESS;
+
+   if (mem->addr.map_count > 1) {
+      mem->addr.map_count--;
+      return VK_SUCCESS;
+   }
 
    if (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) {
       void *reserved =
@@ -396,6 +417,7 @@ panvk_UnmapMemory2KHR(VkDevice _device,
    }
 
    mem->addr.host = NULL;
+   mem->addr.map_count = 0;
 
    return VK_SUCCESS;
 }
@@ -527,4 +549,10 @@ panvk_GetDeviceMemoryOpaqueCaptureAddress(
    VK_FROM_HANDLE(panvk_device_memory, memory, pInfo->memory);
 
    return memory->addr.dev;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_SetDeviceMemoryPriorityEXT(VkDevice device, VkDeviceMemory memory,
+                                 float priority)
+{
 }

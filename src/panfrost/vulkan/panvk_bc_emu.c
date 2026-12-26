@@ -130,14 +130,16 @@ panvk_bc_emu_carrier(const struct panvk_physical_device *pdev, VkFormat format)
    switch (format) {
    case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+      return all ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
    case VK_FORMAT_BC2_UNORM_BLOCK:
    case VK_FORMAT_BC3_UNORM_BLOCK:
-      return all ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : VK_FORMAT_UNDEFINED;
+      return all ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_UNDEFINED;
    case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+      return all ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_UNDEFINED;
    case VK_FORMAT_BC2_SRGB_BLOCK:
    case VK_FORMAT_BC3_SRGB_BLOCK:
-      return all ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_UNDEFINED;
+      return all ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_UNDEFINED;
    case VK_FORMAT_BC4_UNORM_BLOCK:
       return all ? VK_FORMAT_EAC_R11_UNORM_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
    case VK_FORMAT_BC4_SNORM_BLOCK:
@@ -168,7 +170,6 @@ VkFormat
 panvk_bc_emu_store_format(const struct panvk_physical_device *pdev, VkFormat format)
 {
    const VkFormat carrier = panvk_bc_emu_carrier(pdev, format);
-   /* The shader writes the encoded bytes. */
    if (carrier == VK_FORMAT_R8G8B8A8_SRGB)
       return VK_FORMAT_R8G8B8A8_UNORM;
    if (!vk_format_is_compressed(carrier))
@@ -231,6 +232,9 @@ bc_emu_variant(const struct panvk_physical_device *pdev, VkFormat format)
    case VK_FORMAT_R8_SNORM:
    case VK_FORMAT_R8G8_SNORM:
       return PANVK_BC_EMU_SNORM8;
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+      return PANVK_BC_EMU_UNORM8;
    case VK_FORMAT_R16G16B16A16_SFLOAT:
       return PANVK_BC_EMU_F16;
    case VK_FORMAT_R8G8B8A8_UNORM:

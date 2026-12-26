@@ -1725,8 +1725,8 @@ uvec4 astc_from_bc1(uvec4 blk, int off, bool rgba)
    const bool uses3 = (idx & (idx >> 1) & 0x55555555u) != 0u;
    /* Which of the indices 0, 1, 2 the block uses: bits 0-2. */
    const uint lo1 = idx & 0x55555555u, hi1 = (idx >> 1) & 0x55555555u;
-   const uint used = ((~lo1 & ~hi1 & 0x55555555u) != 0u ? 1u : 0u) | ((lo1 & ~hi1) != 0u ? 2u : 0u) |
-                     ((hi1 & ~lo1) != 0u ? 4u : 0u);
+   const uint used = ((~lo1 & ~hi1 & 0x55555555u) != 0u ? 1u : 0u) |
+                     ((lo1 & ~hi1) != 0u ? 2u : 0u) | ((hi1 & ~lo1) != 0u ? 4u : 0u);
 
    if (c0 <= c1 && uses3 && (used & (used - 1u)) == 0u) {
       /* Black (transparent in the RGBA format) and at most one colour: both on one line, so the
@@ -1740,6 +1740,7 @@ uvec4 astc_from_bc1(uvec4 blk, int off, bool rgba)
       b.w = uvec2(~(is3 * 3u), 0u);
       return astc_pack(b);
    }
+
    if (c0 > c1) {
       b.mode = 0x042;
       for (int t = 0; t < 16; t++)
@@ -1777,7 +1778,76 @@ uvec4 astc_from_bc1(uvec4 blk, int off, bool rgba)
    return astc_pack(b);
 }
 
-/* BC2/BC3: the colour half (always four colours) on plane 0, the 16 alpha values on plane 1. */
+int astc_q24_unq(int v)
+{
+   const int A = (v & 1) != 0 ? 0x1ff : 0;
+   const int t = (v >> 1) & 3;
+   const int B = t | (t << 2) | (t << 7);
+   const int T = ((v >> 3) * 44 + B) ^ A;
+   return (A & 0x80) | (T >> 2);
+}
+
+int astc_q24_near(int x)
+{
+   x = clamp(x, 0, 255);
+   if (x <= 127) {
+      const int k = min((x + 5) / 11, 11);
+      return ((k % 3) << 3) | ((k / 3) * 2);
+   }
+   const int k = min((255 - x + 5) / 11, 11);
+   return ((k % 3) << 3) | ((k / 3) * 2) | 1;
+}
+
+int astc_ep2p_get(ivec4 a0, ivec4 a1, ivec4 b0, ivec4 b1, int k)
+{
+   const ivec4 e = (k < 8) ? (((k & 1) != 0) ? a1 : a0) : (((k & 1) != 0) ? b1 : b0);
+   return e[(k >> 1) & 3];
+}
+
+void astc_fit_q24_pair(ivec4 p0, ivec4 p1, out ivec4 out_q0, out ivec4 out_q1,
+                       out int out_w0, out int out_w1, out int out_err)
+{
+   out_err = 1 << 30;
+   out_q0 = ivec4(0);
+   out_q1 = ivec4(0);
+   out_w0 = 0;
+   out_w1 = 7;
+   for (int sw = 0; sw < 2; sw++) {
+      const ivec4 a = sw == 0 ? p0 : p1;
+      const ivec4 b = sw == 0 ? p1 : p0;
+      ivec4 qa, Ea;
+      for (int c = 0; c < 4; c++) {
+         qa[c] = astc_q24_near(a[c]);
+         Ea[c] = astc_q24_unq(qa[c]);
+      }
+      for (int qi = 7; qi >= 5; qi--) {
+         const int w = astc_w_unq(8, qi);
+         ivec4 qb;
+         int err = 0;
+         for (int c = 0; c < 4; c++) {
+            const int tgt = (64 * b[c] - (64 - w) * Ea[c] + (w >> 1)) / w;
+            qb[c] = astc_q24_near(tgt);
+            const int Eb = astc_q24_unq(qb[c]);
+            const int dec_b = ((Ea[c] * 257 * (64 - w) + Eb * 257 * w + 32) >> 6) >> 8;
+            const int da = Ea[c] - a[c];
+            const int db = dec_b - b[c];
+            err += da * da + db * db;
+         }
+         if (err < out_err) {
+            out_err = err;
+            out_q0 = qa;
+            out_q1 = qb;
+            out_w0 = sw == 0 ? 0 : qi;
+            out_w1 = sw == 0 ? qi : 0;
+         }
+      }
+   }
+}
+
+/* BC2/BC3 -> ASTC 4x4: compare 1-partition dual-plane (0x442, 48-level endpoints, 4 RGB + 4 alpha
+ * weights) against 6 canonical 2-partition single-plane candidates (0x042, 16-level endpoints,
+ * 4 RGBA weights per partition -> up to 8 distinct alpha levels across the block) and, for
+ * axis-aligned gradients, a 2-partition 4x2/2x4 weight grid (w_levels=8, 24-level endpoints). */
 uvec4 astc_from_bc23(uvec4 blk, bool bc3)
 {
    int pal[8] = int[](0, 0, 0, 0, 0, 0, 0, 0);
@@ -1798,6 +1868,7 @@ uvec4 astc_from_bc23(uvec4 blk, bool bc3)
 
    const uint c0 = bc_bits(blk, 64, 16), c1 = bc_bits(blk, 80, 16), idx = bc_bits(blk, 96, 32);
    const ivec3 e0 = astc_565(c0), e1 = astc_565(c1);
+   const ivec3 cpal[4] = ivec3[4](e0, e1, (2 * e0 + e1 + 1) / 3, (e0 + 2 * e1 + 1) / 3);
    AstcBlk b = astc_blk_init();
    b.mode = 0x442;
    b.dual = 1;
@@ -1805,10 +1876,26 @@ uvec4 astc_from_bc23(uvec4 blk, bool bc3)
    b.ep_range = 48;
    int amin = 255, amax = 0;
    for (int t = 0; t < 16; t++) {
-      astc_w_set(b, t * 2, int((0x2130u >> (4u * ((idx >> uint(2 * t)) & 3u))) & 15u));
+      const uint ci = (idx >> uint(2 * t)) & 3u;
+      astc_w_set(b, t * 2, int((0x2130u >> (4u * ci)) & 15u));
       const int a = bc3 ? pal[bc_bits(blk, 16 + 3 * t, 3)] : int(bc_bits(blk, 4 * t, 4)) * 17;
       amin = min(amin, a);
       amax = max(amax, a);
+      const ivec3 rgb = cpal[ci];
+      bc_px[t >> 2][t & 3] = uint(rgb.r) | (uint(rgb.g) << 8) | (uint(rgb.b) << 16) | (uint(a) << 24);
+   }
+   if (amin == amax) {
+      /* One alpha value: no second plane, so 8-bit endpoints and the colours exact. */
+      b.mode = 0x042;
+      b.dual = 0;
+      b.ep_range = 256;
+      b.w = uvec2(0u);
+      for (int t = 0; t < 16; t++)
+         astc_w_set(b, t, int((0x2130u >> (4u * ((idx >> uint(2 * t)) & 3u))) & 15u));
+      b.e0 = ivec4(e0, amin);
+      b.e1 = ivec4(e1, amin);
+      astc_order(b);
+      return astc_pack(b);
    }
    if (amin == amax) {
       /* One alpha value: no second plane, so 8-bit endpoints and the colours exact. */
@@ -1831,7 +1918,7 @@ uvec4 astc_from_bc23(uvec4 blk, bool bc3)
    b.e1.a = astc_ep_near(48, amax);
    const int A0 = astc_ep_unq(48, b.e0.a) * 257, A1 = astc_ep_unq(48, b.e1.a) * 257;
    for (int t = 0; t < 16; t++) {
-      const int a = bc3 ? pal[bc_bits(blk, 16 + 3 * t, 3)] : int(bc_bits(blk, 4 * t, 4)) * 17;
+      const int a = bc_px_get(t).a;
       int best = 0, bd = 1 << 30;
       for (int q = 0; q < 4; q++) {
          const int w = astc_w_unq(4, q);
@@ -1844,7 +1931,205 @@ uvec4 astc_from_bc23(uvec4 blk, bool bc3)
       astc_w_set(b, t * 2 + 1, best);
    }
    astc_order(b);
-   return astc_pack(b);
+
+   /* Exact RGBA squared error of the 1-partition dual-plane block. */
+   ivec4 D0, D1;
+   for (int c = 0; c < 4; c++) {
+      D0[c] = astc_ep_unq(48, b.e0[c]) * 257;
+      D1[c] = astc_ep_unq(48, b.e1[c]) * 257;
+   }
+   int best_err = 0;
+   for (int t = 0; t < 16; t++) {
+      const ivec4 tx = bc_px_get(t);
+      const int w_rgb = astc_w_unq(4, astc_w_get(b, t * 2));
+      const int w_a = astc_w_unq(4, astc_w_get(b, t * 2 + 1));
+      for (int c = 0; c < 4; c++) {
+         const int w = (c == 3) ? w_a : w_rgb;
+         const int v = ((D0[c] * (64 - w) + D1[c] * w + 32) >> 6) >> 8;
+         const int d = v - tx[c];
+         best_err += d * d;
+      }
+   }
+
+   if (best_err <= 64)
+      return astc_pack(b);
+
+   /* Try 6 exact ASTC 4x4 2-partition masks (top/bot, left/right, even/odd rows, even/odd cols,
+    * and both diagonals), single-plane mode 0x042 (4 weight levels, 4-bit endpoints 0..15). */
+   const uint seeds[6] = uint[6](17u, 28u, 694u, 195u, 107u, 116u);
+   const uint masks[6] = uint[6](0x00ffu, 0xccccu, 0x0f0fu, 0x5555u, 0x0137u, 0x7310u);
+   bool use_2p = false;
+   uint best_seed = 0u, best_mask = 0u, best_w32 = 0u;
+   ivec4 best_q0_0 = ivec4(0), best_q1_0 = ivec4(0), best_q0_1 = ivec4(0), best_q1_1 = ivec4(0);
+
+   for (int k = 0; k < 6; k++) {
+      const uint mask = masks[k];
+      ivec4 q0[2], q1[2];
+      uint w32 = 0u;
+      int err = 0;
+
+      for (int p = 0; p < 2; p++) {
+         int s0 = -1;
+         for (int t = 0; t < 16; t++) {
+            if ((((mask >> uint(t)) & 1u) != 0u) == (p == 1)) { s0 = t; break; }
+         }
+         const ivec4 ref0 = bc_px_get(s0);
+         int s1 = s0, maxd = -1;
+         for (int t = 0; t < 16; t++) {
+            if ((((mask >> uint(t)) & 1u) != 0u) != (p == 1)) continue;
+            const ivec4 diff = bc_px_get(t) - ref0;
+            const int d2 = diff.r * diff.r + diff.g * diff.g + diff.b * diff.b + diff.a * diff.a;
+            if (d2 > maxd) { maxd = d2; s1 = t; }
+         }
+         const ivec4 ref1 = bc_px_get(s1);
+         int s2 = s1; maxd = -1;
+         for (int t = 0; t < 16; t++) {
+            if ((((mask >> uint(t)) & 1u) != 0u) != (p == 1)) continue;
+            const ivec4 diff = bc_px_get(t) - ref1;
+            const int d2 = diff.r * diff.r + diff.g * diff.g + diff.b * diff.b + diff.a * diff.a;
+            if (d2 > maxd) { maxd = d2; s2 = t; }
+         }
+         const ivec4 p0 = ref1, p1 = bc_px_get(s2);
+         q0[p] = (p0 * 15 + 127) / 255;
+         q1[p] = (p1 * 15 + 127) / 255;
+         const ivec4 E0 = q0[p] * 17 * 257;
+         const ivec4 E1 = q1[p] * 17 * 257;
+
+         for (int t = 0; t < 16; t++) {
+            if ((((mask >> uint(t)) & 1u) != 0u) != (p == 1)) continue;
+            const ivec4 tx = bc_px_get(t);
+            int bw = 0, berr = 1 << 30;
+            for (int q = 0; q < 4; q++) {
+               const int w = astc_w_unq(4, q);
+               int d2 = 0;
+               for (int c = 0; c < 4; c++) {
+                  const int v = ((E0[c] * (64 - w) + E1[c] * w + 32) >> 6) >> 8;
+                  const int d = v - tx[c];
+                  d2 += d * d;
+               }
+               if (d2 < berr) { berr = d2; bw = q; }
+            }
+            err += berr;
+            w32 |= uint(bw) << uint(2 * t);
+         }
+      }
+
+      if (err < best_err) {
+         best_err = err;
+         use_2p = true;
+         best_seed = seeds[k];
+         best_mask = mask;
+         best_w32 = w32;
+         best_q0_0 = q0[0]; best_q1_0 = q1[0];
+         best_q0_1 = q0[1]; best_q1_1 = q1[1];
+      }
+   }
+
+   /* For axis-aligned gradients where 4-bit endpoints still leave > 48 squared error, try a
+    * 2-partition 4x2 (horizontal) or 2x4 (vertical) weight grid with 8 weight levels (24 weight
+    * bits -> 75 endpoint bits -> range 24 endpoints, <= 1 LSB error on 8-step BC3 gradients). */
+   if (best_err > 48) {
+      const bool horiz = (bc_px[0] == bc_px[1]) && (bc_px[0] == bc_px[2]) && (bc_px[0] == bc_px[3]);
+      const bool vert = !horiz &&
+                        (bc_px[0].x == bc_px[0].y && bc_px[0].x == bc_px[0].z && bc_px[0].x == bc_px[0].w) &&
+                        (bc_px[1].x == bc_px[1].y && bc_px[1].x == bc_px[1].z && bc_px[1].x == bc_px[1].w) &&
+                        (bc_px[2].x == bc_px[2].y && bc_px[2].x == bc_px[2].z && bc_px[2].x == bc_px[2].w) &&
+                        (bc_px[3].x == bc_px[3].y && bc_px[3].x == bc_px[3].z && bc_px[3].x == bc_px[3].w);
+      if (horiz || vert) {
+         const ivec4 c0 = bc_px_get(0);
+         const ivec4 c1 = bc_px_get(horiz ? 1 : 4);
+         const ivec4 c2 = bc_px_get(horiz ? 2 : 8);
+         const ivec4 c3 = bc_px_get(horiz ? 3 : 12);
+         /* horiz: seed 28 (mask 0xcccc -> p0=cols 0,1; p1=cols 2,3).
+          * vert:  seed 17 (mask 0x00ff -> p1=rows 0,1; p0=rows 2,3). */
+         ivec4 qa0, qb0, qa1, qb1;
+         int wa0, wb0, wa1, wb1, e0_24, e1_24;
+         if (horiz) {
+            astc_fit_q24_pair(c0, c1, qa0, qb0, wa0, wb0, e0_24);
+            astc_fit_q24_pair(c2, c3, qa1, qb1, wa1, wb1, e1_24);
+         } else {
+            astc_fit_q24_pair(c2, c3, qa0, qb0, wa0, wb0, e0_24);
+            astc_fit_q24_pair(c0, c1, qa1, qb1, wa1, wb1, e1_24);
+         }
+         if (4 * (e0_24 + e1_24) < best_err) {
+            const int s0a = astc_q24_unq(qa0.r) + astc_q24_unq(qa0.g) + astc_q24_unq(qa0.b);
+            const int s0b = astc_q24_unq(qb0.r) + astc_q24_unq(qb0.g) + astc_q24_unq(qb0.b);
+            if (s0a > s0b) {
+               const ivec4 tmp = qa0; qa0 = qb0; qb0 = tmp;
+               wa0 ^= 7; wb0 ^= 7;
+            }
+            const int s1a = astc_q24_unq(qa1.r) + astc_q24_unq(qa1.g) + astc_q24_unq(qa1.b);
+            const int s1b = astc_q24_unq(qb1.r) + astc_q24_unq(qb1.g) + astc_q24_unq(qb1.b);
+            if (s1a > s1b) {
+               const ivec4 tmp = qa1; qa1 = qb1; qb1 = tmp;
+               wa1 ^= 7; wb1 ^= 7;
+            }
+            uvec4 o = uvec4(0u);
+            astc_put(o, 0, 11, horiz ? 0x013u : 0x15fu);
+            astc_put(o, 11, 2, 1u);
+            astc_put(o, 13, 10, horiz ? 28u : 17u);
+            astc_put(o, 23, 6, 12u << 2);
+            int pos = 29;
+            for (int g = 0; g < 16; g += 5) {
+               const int n = min(16 - g, 5);
+               int tv = 0;
+               for (int i = n - 1; i >= 0; i--)
+                  tv = tv * 3 + (astc_ep2p_get(qa0, qb0, qa1, qb1, g + i) >> 3);
+               const uint T = uint(astc_trit_enc_at(tv));
+               for (int i = 0; i < n; i++) {
+                  const uint tlo = (0x75420u >> uint(4 * i)) & 15u;
+                  const uint tn = (0x12122u >> uint(4 * i)) & 15u;
+                  astc_put(o, pos, 3, uint(astc_ep2p_get(qa0, qb0, qa1, qb1, g + i) & 7));
+                  astc_put(o, pos + 3, int(tn), (T >> tlo) & ((1u << tn) - 1u));
+                  pos += 3 + int(tn);
+               }
+            }
+            uint w24 = 0u;
+            if (horiz) {
+               w24 = uint(wa0) | (uint(wb0) << 3) | (uint(wa1) << 6) | (uint(wb1) << 9) |
+                     (uint(wa0) << 12) | (uint(wb0) << 15) | (uint(wa1) << 18) | (uint(wb1) << 21);
+            } else {
+               w24 = uint(wa1) | (uint(wa1) << 3) | (uint(wb1) << 6) | (uint(wb1) << 9) |
+                     (uint(wa0) << 12) | (uint(wa0) << 15) | (uint(wb0) << 18) | (uint(wb0) << 21);
+            }
+            o.w |= bitfieldReverse(w24);
+            return o;
+         }
+      }
+   }
+
+   if (!use_2p)
+      return astc_pack(b);
+
+   /* Enforce CEM 12 blue-contraction order (sum3(e1) >= sum3(e0)) per partition. */
+   if (best_q0_0.r + best_q0_0.g + best_q0_0.b > best_q1_0.r + best_q1_0.g + best_q1_0.b) {
+      const ivec4 tmp = best_q0_0; best_q0_0 = best_q1_0; best_q1_0 = tmp;
+      for (int t = 0; t < 16; t++)
+         if (((best_mask >> uint(t)) & 1u) == 0u)
+            best_w32 ^= 3u << uint(2 * t);
+   }
+   if (best_q0_1.r + best_q0_1.g + best_q0_1.b > best_q1_1.r + best_q1_1.g + best_q1_1.b) {
+      const ivec4 tmp = best_q0_1; best_q0_1 = best_q1_1; best_q1_1 = tmp;
+      for (int t = 0; t < 16; t++)
+         if (((best_mask >> uint(t)) & 1u) != 0u)
+            best_w32 ^= 3u << uint(2 * t);
+   }
+
+   uvec4 o = uvec4(0u);
+   astc_put(o, 0, 11, 0x042u);
+   astc_put(o, 11, 2, 1u);
+   astc_put(o, 13, 10, best_seed);
+   astc_put(o, 23, 6, 12u << 2);
+   astc_put(o, 29, 4, uint(best_q0_0.r)); astc_put(o, 33, 4, uint(best_q1_0.r));
+   astc_put(o, 37, 4, uint(best_q0_0.g)); astc_put(o, 41, 4, uint(best_q1_0.g));
+   astc_put(o, 45, 4, uint(best_q0_0.b)); astc_put(o, 49, 4, uint(best_q1_0.b));
+   astc_put(o, 53, 4, uint(best_q0_0.a)); astc_put(o, 57, 4, uint(best_q1_0.a));
+   astc_put(o, 61, 4, uint(best_q0_1.r)); astc_put(o, 65, 4, uint(best_q1_1.r));
+   astc_put(o, 69, 4, uint(best_q0_1.g)); astc_put(o, 73, 4, uint(best_q1_1.g));
+   astc_put(o, 77, 4, uint(best_q0_1.b)); astc_put(o, 81, 4, uint(best_q1_1.b));
+   astc_put(o, 85, 4, uint(best_q0_1.a)); astc_put(o, 89, 4, uint(best_q1_1.a));
+   o.w |= bitfieldReverse(best_w32);
+   return o;
 }
 
 /* Decoded texels (BC7, in bc_px): CEM 8 with 8 weight levels when opaque; with alpha, dual-plane
@@ -2552,7 +2837,7 @@ void main()
     * Skipped on the transcode path, which must stay ALU-free. */
 #if !defined(BC_OUT_U32X4) && !defined(BC_OUT_EAC) && !defined(BC_OUT_BC3) && \
     !defined(BC_OUT_ASTC) && !defined(BC_OUT_EAC_R) && !defined(BC_OUT_ASTC7) && \
-    !(defined(BC_OUT_UNORM8) && defined(BC_TABLES_BUFFER))
+    !defined(BC_OUT_UNORM8)
    if (((bx | by) & 7) == 0) {
       if (pc.format == BC_FMT_BC4_UNORM || pc.format == BC_FMT_BC4_SNORM) {
          bc_record_spread(blk, 0, int(bc_bits(blk, 0, 8)), int(bc_bits(blk, 8, 8)));
@@ -2648,6 +2933,45 @@ void main()
       bc_rgtc_block(blk, 64, true, green);
       for (int t = 0; t < 16; t++) texels[t] = vec4(red[t], green[t], 0.0, 1.0);
       break;
+#endif
+#if defined(BC_OUT_UNORM8)
+   case BC_FMT_BC2:
+   case BC_FMT_BC3: {
+      const bool bc3 = (pc.format == BC_FMT_BC3);
+      int apal[8] = int[](0, 0, 0, 0, 0, 0, 0, 0);
+      if (bc3) {
+         const int a0 = int(bc_bits(blk, 0, 8)), a1 = int(bc_bits(blk, 8, 8));
+         apal[0] = a0;
+         apal[1] = a1;
+         if (a0 > a1) {
+            for (int i = 1; i < 7; i++)
+               apal[i + 1] = ((7 - i) * a0 + i * a1 + 3) / 7;
+         } else {
+            for (int i = 1; i < 5; i++)
+               apal[i + 1] = ((5 - i) * a0 + i * a1 + 2) / 5;
+            apal[6] = 0;
+            apal[7] = 255;
+         }
+      }
+      const uint c0 = bc_bits(blk, 64, 16), c1 = bc_bits(blk, 80, 16);
+      const uint idx = bc_bits(blk, 96, 32);
+      const int r0 = int((c0 >> 11) & 31u), g0 = int((c0 >> 5) & 63u), b0 = int(c0 & 31u);
+      const int r1 = int((c1 >> 11) & 31u), g1 = int((c1 >> 5) & 63u), b1 = int(c1 & 31u);
+      const ivec3 e0 = ivec3((r0 << 3) | (r0 >> 2), (g0 << 2) | (g0 >> 4), (b0 << 3) | (b0 >> 2));
+      const ivec3 e1 = ivec3((r1 << 3) | (r1 >> 2), (g1 << 2) | (g1 >> 4), (b1 << 3) | (b1 >> 2));
+      const ivec3 cpal[4] = ivec3[](
+         e0,
+         e1,
+         (2 * e0 + e1 + 1) / 3,
+         (e0 + 2 * e1 + 1) / 3
+      );
+      for (int t = 0; t < 16; t++) {
+         const ivec3 rgb = cpal[(idx >> uint(2 * t)) & 3u];
+         const int a = bc3 ? apal[bc_bits(blk, 16 + 3 * t, 3)] : int(bc_bits(blk, 4 * t, 4)) * 17;
+         texels[t] = vec4(ivec4(rgb, a)) / 255.0;
+      }
+      break;
+   }
 #endif
    default: /* BC_FMT_BC7 */
 /* Every variant that consumes decoded BC7 texels must be listed here: the #else writes opaque

@@ -397,7 +397,8 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
          uint8_t rt_mask = cmdbuf->state.gfx.render.bound_attachments &
                            MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
          uint8_t rt_written = color_attachment_written_mask(
-            fs, &cmdbuf->vk.dynamic_graphics_state.cal);
+            fs, &cmdbuf->vk.dynamic_graphics_state.cal,
+            &cmdbuf->vk.dynamic_graphics_state.cb);
          uint8_t rt_read = color_attachment_read_mask(fs, &dyns->ial, rt_mask);
          enum pan_earlyzs_zs_tilebuf_read zs_read =
             (z_attachment_read(fs, &dyns->ial) ||

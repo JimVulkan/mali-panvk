@@ -164,6 +164,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_depth_clip_enable = true,
       .EXT_depth_clip_control = true,
       .EXT_device_address_binding_report = true,
+      .EXT_device_fault = true,
       .EXT_device_memory_report = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control = true,
@@ -176,6 +177,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_acquire_unmodified = true,
       .EXT_external_memory_dma_buf = true,
+      .EXT_frame_boundary = true,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -193,20 +195,27 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_legacy_dithering = true,
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
-      .EXT_map_memory_placed = true,
+      .EXT_map_memory_placed =
+         !pan_kmod_dev_is_kbase(device->kmod.dev) ||
+         (device->kmod.dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_KBASE_PLACEABLE),
       .EXT_nested_command_buffer = PAN_ARCH >= 10,
       .EXT_memory_budget = true,
+      .EXT_memory_priority = PAN_ARCH >= 10,
+      .EXT_pageable_device_local_memory = PAN_ARCH >= 10,
+      .EXT_multi_draw = true,
       .EXT_non_seamless_cube_map = true,
       .EXT_mutable_descriptor_type = PAN_ARCH >= 9,
       .EXT_multisampled_render_to_single_sampled = true,
       .EXT_physical_device_drm = true,
       .EXT_pipeline_creation_cache_control = true,
       .EXT_pipeline_creation_feedback = true,
+      .EXT_pipeline_protected_access = true,
       .EXT_pipeline_robustness = true,
 #ifdef PANVK_USE_WSI_PLATFORM
 	  .EXT_present_timing =
          device->kmod.dev->props.gpu_can_query_timestamp,
 #endif
+      .EXT_primitives_generated_query = PAN_ARCH >= 10,
       .EXT_private_data = true,
       .EXT_primitive_topology_list_restart = true,
       .EXT_provoking_vertex = true,
@@ -218,6 +227,8 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
       .EXT_shader_atomic_float = true,
+      .EXT_shader_atomic_float2 = true,
+      .EXT_shader_object = PAN_ARCH >= 9 && debug_get_bool_option("PANVK_SHADER_OBJECT", true),
       .EXT_shader_demote_to_helper_invocation = true,
       .EXT_shader_image_atomic_int64 = PAN_ARCH >= 9,
       .EXT_shader_module_identifier = true,
@@ -238,7 +249,7 @@ panvk_per_arch(get_physical_device_extensions)(
       /* Captured from the geometry shader emulation (panvk_nir_lower_gs.c). */
       .EXT_transform_feedback = true,
       .EXT_vertex_attribute_divisor = true,
-      .EXT_vertex_attribute_robustness = true,
+      .EXT_vertex_attribute_robustness = PAN_ARCH >= 10,
       .EXT_vertex_input_dynamic_state = true,
       .EXT_ycbcr_2plane_444_formats = PAN_ARCH >= 10,
       .EXT_ycbcr_image_arrays = PAN_ARCH >= 10,
@@ -349,7 +360,7 @@ panvk_per_arch(get_physical_device_features)(
       /* An internal geometry shader draws the lines or points (polygon_mode_gs); on v9+ between
        * the vertex shader's PANVK_VS_VARIANT_POLY_* variants. */
       .fillModeNonSolid = true,
-      .depthBounds = false,
+      .depthBounds = PAN_ARCH >= 9,
       .wideLines = true,
       .largePoints = true,
       /* blend shaders force alpha to one (panvk_vX_blend.c), JM and CSF */
@@ -372,10 +383,10 @@ panvk_per_arch(get_physical_device_features)(
        * stores over the position and varying variants, which the spec allows as extra
        * invocations. vkd3d-proton needs this for D3D12 feature level 11_1 and up. */
       .vertexPipelineStoresAndAtomics =
-         PAN_ARCH < 9 || PAN_ARCH >= 13 ||
+         PAN_ARCH != 9 ||
          instance->drirc.misc.force_enable_shader_atomics,
       .fragmentStoresAndAtomics = true,
-      .shaderTessellationAndGeometryPointSize = false,
+      .shaderTessellationAndGeometryPointSize = PAN_ARCH >= 9,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
       .shaderStorageImageMultisample = false,
@@ -388,11 +399,11 @@ panvk_per_arch(get_physical_device_features)(
       /* Per fragment, see panvk_nir_lower_clip_cull_fs. */
       .shaderClipDistance = true,
       .shaderCullDistance = true,
-      .shaderFloat64 = false,
+      .shaderFloat64 = PAN_ARCH >= 9 && debug_get_bool_option("PANVK_SHADER_FLOAT64", true),
       .shaderInt64 = true,
       .shaderInt16 = true,
       .shaderResourceResidency = false,
-      .shaderResourceMinLod = false,
+      .shaderResourceMinLod = true,
       .sparseBinding = has_sparse,
       .sparseResidencyBuffer = has_sparse,
       .sparseResidencyImage2D = has_sparse,
@@ -402,8 +413,8 @@ panvk_per_arch(get_physical_device_features)(
       .sparseResidency8Samples = false,
       .sparseResidency16Samples = false,
       .sparseResidencyAliased = false, /* https://gitlab.freedesktop.org/panfrost/mesa/-/issues/237 */
-      .variableMultisampleRate = false,
-      .inheritedQueries = false,
+      .variableMultisampleRate = PAN_ARCH >= 10,
+      .inheritedQueries = PAN_ARCH >= 10,
 
       /* Vulkan 1.1 */
       .storageBuffer16BitAccess = true,
@@ -582,12 +593,12 @@ panvk_per_arch(get_physical_device_features)(
       /* VK_EXT_extended_dynamic_state2 */
       .extendedDynamicState2 = true,
       .extendedDynamicState2LogicOp = true,
-      .extendedDynamicState2PatchControlPoints = false,
+      .extendedDynamicState2PatchControlPoints = true,
 
       /* VK_EXT_extended_dynamic_state3 */
-      .extendedDynamicState3TessellationDomainOrigin = false,
+      .extendedDynamicState3TessellationDomainOrigin = true,
       .extendedDynamicState3DepthClampEnable = true,
-      .extendedDynamicState3PolygonMode = false,
+      .extendedDynamicState3PolygonMode = true,
       .extendedDynamicState3RasterizationSamples = true,
       .extendedDynamicState3SampleMask = true,
       .extendedDynamicState3AlphaToCoverageEnable = true,
@@ -605,7 +616,7 @@ panvk_per_arch(get_physical_device_features)(
       .extendedDynamicState3ProvokingVertexMode = false,
       .extendedDynamicState3LineRasterizationMode = true,
       .extendedDynamicState3LineStippleEnable = false,
-      .extendedDynamicState3DepthClipNegativeOneToOne = false,
+      .extendedDynamicState3DepthClipNegativeOneToOne = true,
       .extendedDynamicState3ViewportWScalingEnable = false,
       .extendedDynamicState3ViewportSwizzle = false,
       .extendedDynamicState3CoverageToColorEnable = false,
@@ -728,6 +739,7 @@ panvk_per_arch(get_physical_device_features)(
       .shaderModuleIdentifier = true,
 
       /* VK_EXT_shader_replicated_composites */
+      .shaderObject = PAN_ARCH >= 9 && debug_get_bool_option("PANVK_SHADER_OBJECT", true),
       .shaderReplicatedComposites = true,
 
       /* VK_EXT_shader_uniform_buffer_unsized_array */
@@ -735,17 +747,23 @@ panvk_per_arch(get_physical_device_features)(
 
       /* VK_EXT_shader_atomic_float */
       .shaderBufferFloat32Atomics = true,
-      .shaderBufferFloat32AtomicAdd = false,
+      .shaderBufferFloat32AtomicAdd = true,
       .shaderBufferFloat64Atomics = false,
       .shaderBufferFloat64AtomicAdd = false,
       .shaderSharedFloat32Atomics = true,
-      .shaderSharedFloat32AtomicAdd = false,
+      .shaderSharedFloat32AtomicAdd = true,
       .shaderSharedFloat64Atomics = false,
       .shaderSharedFloat64AtomicAdd = false,
       .shaderImageFloat32Atomics = true,
-      .shaderImageFloat32AtomicAdd = false,
+      .shaderImageFloat32AtomicAdd = true,
       .sparseImageFloat32Atomics = has_sparse,
-      .sparseImageFloat32AtomicAdd = false,
+      .sparseImageFloat32AtomicAdd = has_sparse,
+
+      /* VK_EXT_shader_atomic_float2 */
+      .shaderBufferFloat32AtomicMinMax = true,
+      .shaderSharedFloat32AtomicMinMax = true,
+      .shaderImageFloat32AtomicMinMax = true,
+      .sparseImageFloat32AtomicMinMax = has_sparse,
 
       /* VK_EXT_shader_image_atomic_int64 */
       .shaderImageInt64Atomics = PAN_ARCH >= 9,
@@ -772,12 +790,31 @@ panvk_per_arch(get_physical_device_features)(
       .nestedCommandBufferSimultaneousUse = PAN_ARCH >= 10,
 
       /* VK_EXT_map_memory_placed */
-      /* kbase maps its own memory where it likes: placed maps need dma-buf backed memory. */
       .memoryMapPlaced =
          !pan_kmod_dev_is_kbase(device->kmod.dev) ||
          (device->kmod.dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_KBASE_PLACEABLE),
       .memoryMapRangePlaced = false,
-      .memoryUnmapReserve = true,
+      .memoryUnmapReserve =
+         !pan_kmod_dev_is_kbase(device->kmod.dev) ||
+         (device->kmod.dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_KBASE_PLACEABLE),
+      .memoryPriority = PAN_ARCH >= 10,
+      .pageableDeviceLocalMemory = PAN_ARCH >= 10,
+
+      /* VK_EXT_multi_draw */
+      .multiDraw = true,
+
+      /* VK_EXT_vertex_attribute_robustness */
+      .vertexAttributeRobustness = PAN_ARCH >= 10,
+
+      /* VK_EXT_pipeline_protected_access */
+      .pipelineProtectedAccess = false,
+
+      /* VK_EXT_frame_boundary */
+      .frameBoundary = true,
+
+      /* VK_EXT_device_fault */
+      .deviceFault = true,
+      .deviceFaultVendorBinary = false,
 
       /* VK_EXT_non_seamless_cube_map */
       .nonSeamlessCubeMap = true,
@@ -786,6 +823,11 @@ panvk_per_arch(get_physical_device_features)(
       .unifiedImageLayouts = true,
       /* Video is not currently supported, so set to false */
       .unifiedImageLayoutsVideo = false,
+
+      /* VK_EXT_primitives_generated_query */
+      .primitivesGeneratedQuery = PAN_ARCH >= 10,
+      .primitivesGeneratedQueryWithRasterizerDiscard = false,
+      .primitivesGeneratedQueryWithNonZeroStreams = false,
 
       /* VK_EXT_zero_initialize_device_memory */
       .zeroInitializeDeviceMemory = true,
@@ -1000,16 +1042,16 @@ panvk_per_arch(get_physical_device_properties)(
       /* Tessellation is emulated (panvk_nir_lower_gs.c); these are the spec minimums. */
       .maxTessellationGenerationLevel = 64,
       .maxTessellationPatchSize = 32,
-      .maxTessellationControlPerVertexInputComponents = 64,
-      .maxTessellationControlPerVertexOutputComponents = 64,
+      .maxTessellationControlPerVertexInputComponents = PAN_ARCH >= 10 ? 128 : 64,
+      .maxTessellationControlPerVertexOutputComponents = PAN_ARCH >= 10 ? 128 : 64,
       .maxTessellationControlPerPatchOutputComponents = 120,
-      .maxTessellationControlTotalOutputComponents = 2048,
-      .maxTessellationEvaluationInputComponents = 64,
-      .maxTessellationEvaluationOutputComponents = 64,
+      .maxTessellationControlTotalOutputComponents = PAN_ARCH >= 10 ? 4096 : 2048,
+      .maxTessellationEvaluationInputComponents = PAN_ARCH >= 10 ? 128 : 64,
+      .maxTessellationEvaluationOutputComponents = PAN_ARCH >= 10 ? 128 : 64,
       /* Matching what the vendor driver reports on the same chip, except invocations: the
        * emulation runs a geometry shader once per input primitive, not N times. */
       /* One emulation invocation per (primitive, gl_InvocationID); 32 is the spec minimum. */
-      .maxGeometryShaderInvocations = 32,
+      .maxGeometryShaderInvocations = PAN_ARCH >= 10 ? 64 : 32,
       .maxGeometryInputComponents = 64,
       .maxGeometryOutputComponents = 128,
       .maxGeometryOutputVertices = 256,
@@ -1018,7 +1060,11 @@ panvk_per_arch(get_physical_device_properties)(
       .maxFragmentInputComponents = 128,
       /* 8 render targets. */
       .maxFragmentOutputAttachments = MAX_RTS,
-      .maxFragmentDualSrcAttachments = max_cbuf_atts,
+      /* Only render target 0 is validated for dual-source blending: the
+       * compiler keeps one SRC1 type per shader (blend_src1_type, asserted
+       * to be set once) and the blend shader is built from that single type
+       * for every render target. Gallium panfrost reports 1 as well. */
+      .maxFragmentDualSrcAttachments = 1,
       /* 8 render targets, 2^12 storage buffers and 2^8 storage images (see
        * above).
        */
@@ -1159,8 +1205,14 @@ panvk_per_arch(get_physical_device_properties)(
       /* VK_KHR_driver_properties */
       .driverID = VK_DRIVER_ID_MESA_PANVK,
       .conformanceVersion = get_conformance_version(),
+      /* Valhall has one 2-bit flush-to-zero mode per shader (Preserve, DX11
+       * = FP32 flushed and FP16 preserved, Always = both flushed) and no
+       * per-instruction override, so only FP32 can differ from the 16/64-bit
+       * types, and "flush FP16, preserve FP32" does not exist.
+       * shaderDenormFlushToZeroFloat16/64 are therefore not reported.
+       */
       .denormBehaviorIndependence =
-         PAN_ARCH >= 9 ? VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE
+         PAN_ARCH >= 9 ? VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY
                        : VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
       .roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
       .shaderSignedZeroInfNanPreserveFloat16 = true,
@@ -1169,9 +1221,9 @@ panvk_per_arch(get_physical_device_properties)(
       .shaderDenormPreserveFloat16 = true,
       .shaderDenormPreserveFloat32 = true,
       .shaderDenormPreserveFloat64 = true,
-      .shaderDenormFlushToZeroFloat16 = true,
+      .shaderDenormFlushToZeroFloat16 = PAN_ARCH < 9,
       .shaderDenormFlushToZeroFloat32 = true,
-      .shaderDenormFlushToZeroFloat64 = true,
+      .shaderDenormFlushToZeroFloat64 = PAN_ARCH < 9,
       .shaderRoundingModeRTEFloat16 = true,
       .shaderRoundingModeRTEFloat32 = true,
       .shaderRoundingModeRTEFloat64 = false,
@@ -1335,7 +1387,7 @@ panvk_per_arch(get_physical_device_properties)(
       /* We do not currently support VK_EXT_shader_object but this is used
        * internally by vk_shader
        */
-      .shaderBinaryVersion = 0,
+      .shaderBinaryVersion = PAN_ARCH >= 9 ? 1 : 0,
 
       /* VK_KHR_maintenance7 */
       /* We don't implement VK_KHR_fragment_shading_rate */
@@ -1374,6 +1426,9 @@ panvk_per_arch(get_physical_device_properties)(
 
       /* VK_EXT_custom_border_color */
       .maxCustomBorderColorSamplers = 32768,
+
+      /* VK_EXT_multi_draw */
+      .maxMultiDrawCount = 2048,
 
       /* VK_EXT_descriptor_heap: each heap is a resource table entry of
        * PANVK_DESCRIPTOR_SIZE descriptors, indexed by a 24-bit handle. */

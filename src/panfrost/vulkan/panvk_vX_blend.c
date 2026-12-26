@@ -277,12 +277,22 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
    const struct vk_color_attachment_location_state *cal = &dyns->cal;
    const struct panvk_shader_variant *fs =
       panvk_shader_only_variant(cmdbuf->state.gfx.fs.shader);
+   struct panvk_blend_info *blend_info = &cmdbuf->state.gfx.cb.info;
+   if (!fs) {
+      memset(blend_info, 0, sizeof(*blend_info));
+      for (uint8_t i = 0; i < cmdbuf->state.gfx.render.fb.layout.rt_count; i++) {
+         pan_pack(&bds[i], BLEND, cfg) {
+            cfg.enable = false;
+            cfg.internal.mode = MALI_BLEND_MODE_OFF;
+         }
+      }
+      return VK_SUCCESS;
+   }
    const struct pan_shader_info *fs_info = &fs->info;
    uint64_t fs_code = panvk_shader_variant_get_dev_addr(fs);
    const struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
    const VkFormat *color_attachment_formats = render->color_attachments.fmts;
    const uint8_t *color_attachment_samples = render->color_attachments.samples;
-   struct panvk_blend_info *blend_info = &cmdbuf->state.gfx.cb.info;
    struct pan_blend_state bs = {
       .alpha_to_one = dyns->ms.alpha_to_one_enable,
       .logicop_enable = cb->logic_op_enable,

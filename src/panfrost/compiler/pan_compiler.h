@@ -679,4 +679,14 @@ pan_max_multiview_view_count(unsigned arch)
    return arch >= 14 ? 16 : 8;
 }
 
+/* Software tag stored in unused upper bits [31:30] of Valhall MALI_BUFFER dw7
+ * (Internal Conversion) to identify 32-bit texel buffer formats for type punning.
+ */
+#define PAN_BUF_CVT_TAG_SHIFT 30
+#define PAN_BUF_CVT_TAG_MASK  (0x3u << PAN_BUF_CVT_TAG_SHIFT)
+#define PAN_BUF_CVT_TAG_NONE  0u
+#define PAN_BUF_CVT_TAG_FLOAT 1u
+#define PAN_BUF_CVT_TAG_UINT  2u
+#define PAN_BUF_CVT_TAG_SINT  3u
+
 #endif /* __PAN_COMPILER_H__ */

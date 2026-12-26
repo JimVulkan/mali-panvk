@@ -916,6 +916,8 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
 
+   panvk_per_arch(flush_tess_coalesce)(cmd);
+
    assert(index == 0 || pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT);
 
    switch (pool->vk.query_type) {
@@ -947,6 +949,8 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
 
+   panvk_per_arch(flush_tess_coalesce)(cmd);
+
    assert(index == 0 || pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT);
 
    switch (pool->vk.query_type) {
@@ -976,6 +980,8 @@ panvk_per_arch(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
+
+   panvk_per_arch(flush_tess_coalesce)(cmd);
 
    panvk_cmd_write_timestamp_query(cmd, stage, pool, query);
 }

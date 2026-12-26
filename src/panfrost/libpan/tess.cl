@@ -17,6 +17,7 @@
  * a stride of the grid.
  */
 
+#define POLY_TESS_AS global
 #include "compiler/libcl/libcl.h"
 #include "genxml/gen_macros.h"
 #include "lib/pan_encoder.h"
@@ -26,21 +27,21 @@
 #if PAN_ARCH >= 6
 
 KERNEL(1)
-panlib_tess_isoline(constant struct poly_tess_params *p, uint32_t mode)
+panlib_tess_isoline(global struct poly_tess_params *p, uint32_t mode)
 {
    for (uint patch = cl_global_id.x; patch < p->nr_patches; patch += cl_global_size.x)
       poly_tess_isoline_process(p, patch, (enum poly_tess_mode)mode);
 }
 
 KERNEL(1)
-panlib_tess_tri(constant struct poly_tess_params *p, uint32_t mode)
+panlib_tess_tri(global struct poly_tess_params *p, uint32_t mode)
 {
    for (uint patch = cl_global_id.x; patch < p->nr_patches; patch += cl_global_size.x)
       poly_tess_tri_process(p, patch, (enum poly_tess_mode)mode);
 }
 
 KERNEL(1)
-panlib_tess_quad(constant struct poly_tess_params *p, uint32_t mode)
+panlib_tess_quad(global struct poly_tess_params *p, uint32_t mode)
 {
    for (uint patch = cl_global_id.x; patch < p->nr_patches; patch += cl_global_size.x)
       poly_tess_quad_process(p, patch, (enum poly_tess_mode)mode);
@@ -155,8 +156,8 @@ panlib_tess_indirect_setup(global struct libpan_tess_indirect *t)
  * total is 0 when the heap cannot take the index buffer, which drops the draw instead of
  * overrunning memory. A geometry shader after the tess eval shader runs on the primitive count.
  */
-KERNEL(1)
-panlib_tess_prefix_sum(global struct poly_tess_params *p, uint32_t reset_heap,
+static inline void
+tess_commit_allocation(global struct poly_tess_params *p, uint32_t reset_heap,
                        global uint32_t *out)
 {
    if (reset_heap)
@@ -186,9 +187,133 @@ panlib_tess_prefix_sum(global struct poly_tess_params *p, uint32_t reset_heap,
    p->heap->bottom = bottom + size_B;
    p->index_buffer = (global uint32_t *)(p->heap->base + bottom);
 
+   const uint vpp = p->points_mode ? 1 : p->isolines ? 2 : 3;
    out[0] = total;
    out[1] = bottom / 4;
-   out[2] = total / (p->points_mode ? 1 : p->isolines ? 2 : 3);
+   out[2] = total / vpp;
+
+   if (p->out_draws) {
+      p->out_draws[0] = total - total % vpp;
+      p->out_draws[1] = 1;
+      p->out_draws[2] = 0;
+      p->out_draws[3] = 0;
+      p->out_draws[4] = 0;
+      p->out_draws[5] = max((total + 63u) >> 6, 1u);
+      p->out_draws[6] = 1;
+      p->out_draws[7] = 0;
+   }
+}
+
+KERNEL(64)
+panlib_tess_prefix_sum(global struct poly_tess_params *p, uint32_t reset_heap,
+                       global uint32_t *out)
+{
+   const uint tid = cl_local_id.x;
+   const uint n = p->nr_patches;
+   const uint chunk = (n + 63u) >> 6;
+   const uint start = min(tid * chunk, n);
+   const uint end = min(start + chunk, n);
+
+   local uint s_totals[64];
+   uint local_sum = 0;
+   for (uint i = start; i < end; i++)
+      local_sum += p->counts[i];
+   s_totals[tid] = local_sum;
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   if (tid == 0) {
+      if (reset_heap)
+         p->heap->bottom = 0;
+
+      uint total = 0;
+      for (uint t = 0; t < 64; t++) {
+         uint c = s_totals[t];
+         s_totals[t] = total;
+         total += c;
+      }
+
+      uint size_B = align(total * 4, 16);
+      uint bottom = p->heap->bottom;
+      const ulong need = (ulong)bottom + 3ul * size_B + 32ul * n + 16;
+      if (need >= p->heap->size) {
+         p->nr_patches = 0;
+         total = 0;
+         size_B = 0;
+      }
+
+      p->heap->bottom = bottom + size_B;
+      p->index_buffer = (global uint32_t *)(p->heap->base + bottom);
+
+      const uint vpp = p->points_mode ? 1 : p->isolines ? 2 : 3;
+      out[0] = total;
+      out[1] = bottom / 4;
+      out[2] = total / vpp;
+
+      if (p->out_draws) {
+         p->out_draws[0] = total - total % vpp;
+         p->out_draws[1] = 1;
+         p->out_draws[2] = 0;
+         p->out_draws[3] = 0;
+         p->out_draws[4] = 0;
+         p->out_draws[5] = max((total + 63u) >> 6, 1u);
+         p->out_draws[6] = 1;
+         p->out_draws[7] = 0;
+      }
+   }
+   barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+
+   if (p->nr_patches == 0) {
+      for (uint i = start; i < end; i++)
+         p->counts[i] = 0;
+   } else {
+      uint running = s_totals[tid];
+      for (uint i = start; i < end; i++) {
+         running += p->counts[i];
+         p->counts[i] = running;
+      }
+   }
+}
+
+/* Fused COUNT + scan + WITH_COUNTS for <= 64 triangle/isoline patches in one
+ * 64-thread workgroup (keeps per-thread stack <= 4 KiB). */
+KERNEL(64)
+panlib_tess_count_draw(global struct poly_tess_params *p, uint32_t reset_heap,
+                       global uint32_t *out, uint32_t isolines)
+{
+   const uint patch = cl_local_id.x;
+   if (patch < p->nr_patches) {
+      if (isolines)
+         poly_tess_isoline_process(p, patch, POLY_TESS_MODE_COUNT);
+      else
+         poly_tess_tri_process(p, patch, POLY_TESS_MODE_COUNT);
+   }
+   barrier(CLK_GLOBAL_MEM_FENCE);
+
+   if (patch == 0)
+      tess_commit_allocation(p, reset_heap, out);
+   barrier(CLK_GLOBAL_MEM_FENCE);
+
+   if (patch < p->nr_patches) {
+      if (isolines)
+         poly_tess_isoline_process(p, patch, POLY_TESS_MODE_WITH_COUNTS);
+      else
+         poly_tess_tri_process(p, patch, POLY_TESS_MODE_WITH_COUNTS);
+   }
+}
+
+/* Fused COUNT + scan for <= 64 quad patches; WITH_COUNTS runs in
+ * panlib_tess_quad so each kernel stays under the 4 KiB stack threshold. */
+KERNEL(64)
+panlib_tess_quad_count_scan(global struct poly_tess_params *p, uint32_t reset_heap,
+                            global uint32_t *out)
+{
+   const uint patch = cl_local_id.x;
+   if (patch < p->nr_patches)
+      poly_tess_quad_process(p, patch, POLY_TESS_MODE_COUNT);
+   barrier(CLK_GLOBAL_MEM_FENCE);
+
+   if (patch == 0)
+      tess_commit_allocation(p, reset_heap, out);
 }
 
 #endif

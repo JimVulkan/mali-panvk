@@ -9,11 +9,14 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdlib.h>
+
 #include "panvk_cmd_pool.h"
 #include "panvk_device.h"
 #include "panvk_entrypoints.h"
 #include "vk_common_entrypoints.h"
 
+#include "util/u_debug.h"
 #include "vk_alloc.h"
 #include "vk_log.h"
 
@@ -26,8 +29,8 @@ panvk_CreateCommandPool(VkDevice _device,
    VK_FROM_HANDLE(panvk_device, device, _device);
    struct panvk_cmd_pool *pool;
 
-   pool = vk_alloc2(&device->vk.alloc, pAllocator, sizeof(*pool), 8,
-                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   pool = vk_zalloc2(&device->vk.alloc, pAllocator, sizeof(*pool), 8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (pool == NULL)
       return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
@@ -77,18 +80,148 @@ panvk_DestroyCommandPool(VkDevice _device, VkCommandPool commandPool,
    vk_free2(&device->vk.alloc, pAllocator, pool);
 }
 
+static bool
+panvk_cmd_pool_trim_enabled(void)
+{
+   static int v = -1;
+   if (v < 0) {
+      const char *e = getenv("PANVK_CMD_POOL_TRIM");
+      v = !(e && e[0] == '0');
+   }
+   return v;
+}
+
+static bool
+panvk_cmd_pool_autotrim_enabled(struct panvk_device *dev)
+{
+   static int v = -1;
+   if (v < 0)
+      v = debug_get_bool_option("PANVK_CMD_POOL_AUTOTRIM", false);
+   const struct panvk_physical_device *pdev =
+      to_panvk_physical_device(dev->vk.physical);
+   return v && pan_arch(pdev->kmod.dev->props.gpu_id) >= 10;
+}
+
+static unsigned
+panvk_cmd_pool_autotrim_window(void)
+{
+   static int v = -1;
+   if (v < 0)
+      v = MAX2((int)debug_get_num_option("PANVK_CMD_POOL_AUTOTRIM_WINDOW", 64),
+               0);
+   return v;
+}
+
+static void
+panvk_cmd_pool_release_free_bos(struct panvk_cmd_pool *pool)
+{
+   panvk_bo_pool_cleanup(&pool->cs_bo_pool);
+   panvk_bo_pool_cleanup(&pool->desc_bo_pool);
+   panvk_bo_pool_cleanup(&pool->varying_bo_pool);
+   panvk_bo_pool_cleanup(&pool->varying_big_bo_pool);
+   panvk_bo_pool_cleanup(&pool->tls_bo_pool);
+   panvk_bo_pool_cleanup(&pool->tls_big_bo_pool);
+
+   list_for_each_entry_safe(struct panvk_cmd_pool_obj, obj, &pool->push_sets,
+                            node) {
+      list_del(&obj->node);
+      vk_free(&pool->vk.alloc, obj);
+   }
+}
+
+#define PANVK_CMD_POOL_BO_POOLS 6
+
+static void
+panvk_cmd_pool_bo_pools(struct panvk_cmd_pool *pool,
+                        struct panvk_bo_pool *out[PANVK_CMD_POOL_BO_POOLS])
+{
+   out[0] = &pool->cs_bo_pool;
+   out[1] = &pool->desc_bo_pool;
+   out[2] = &pool->varying_bo_pool;
+   out[3] = &pool->varying_big_bo_pool;
+   out[4] = &pool->tls_bo_pool;
+   out[5] = &pool->tls_big_bo_pool;
+}
+
+static void
+panvk_bo_pool_trim_to(struct panvk_bo_pool *bo_pool, unsigned have,
+                      unsigned keep)
+{
+   while (have > keep && !list_is_empty(&bo_pool->free_bos)) {
+      struct panvk_priv_bo *bo =
+         list_last_entry(&bo_pool->free_bos, struct panvk_priv_bo, node);
+      list_del(&bo->node);
+      bo_pool->size -= pan_kmod_bo_size(bo->bo);
+      panvk_priv_bo_unref(bo);
+      have--;
+   }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 panvk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
                        VkCommandPoolResetFlags flags)
 {
    VK_FROM_HANDLE(panvk_cmd_pool, pool, commandPool);
+   VK_FROM_HANDLE(panvk_device, device, _device);
 
    const bool release_resources =
       (flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) != 0;
-   if (release_resources) {
-      panvk_bo_pool_cleanup(&pool->tls_big_bo_pool);
-      panvk_bo_pool_cleanup(&pool->varying_big_bo_pool);
+
+   if (!panvk_cmd_pool_trim_enabled()) {
+      if (release_resources) {
+         panvk_bo_pool_cleanup(&pool->tls_big_bo_pool);
+         panvk_bo_pool_cleanup(&pool->varying_big_bo_pool);
+      }
+      return vk_common_ResetCommandPool(_device, commandPool, flags);
    }
 
-   return vk_common_ResetCommandPool(_device, commandPool, flags);
+   struct panvk_bo_pool *bo_pools[PANVK_CMD_POOL_BO_POOLS];
+   unsigned before[PANVK_CMD_POOL_BO_POOLS] = {0};
+   const bool autotrim =
+      !release_resources && panvk_cmd_pool_autotrim_enabled(device);
+   if (autotrim) {
+      panvk_cmd_pool_bo_pools(pool, bo_pools);
+      for (unsigned i = 0; i < PANVK_CMD_POOL_BO_POOLS; i++)
+         before[i] = list_length(&bo_pools[i]->free_bos);
+   }
+
+   VkResult result = vk_common_ResetCommandPool(_device, commandPool, flags);
+
+   if (result == VK_SUCCESS && release_resources)
+      panvk_cmd_pool_release_free_bos(pool);
+
+   if (result == VK_SUCCESS && autotrim) {
+      const unsigned window = panvk_cmd_pool_autotrim_window();
+      for (unsigned i = 0; i < PANVK_CMD_POOL_BO_POOLS; i++) {
+         const unsigned after = list_length(&bo_pools[i]->free_bos);
+         const unsigned used = after > before[i] ? after - before[i] : 0;
+         unsigned base = used;
+         if (window) {
+            pool->autotrim.cur[i] = MAX2(pool->autotrim.cur[i], used);
+            base = MAX2(pool->autotrim.cur[i], pool->autotrim.prev[i]);
+         }
+         panvk_bo_pool_trim_to(bo_pools[i], after, base + MAX2(base / 4, 2));
+      }
+      if (window && ++pool->autotrim.resets >= window) {
+         pool->autotrim.resets = 0;
+         for (unsigned i = 0; i < PANVK_CMD_POOL_BO_POOLS; i++) {
+            pool->autotrim.prev[i] = pool->autotrim.cur[i];
+            pool->autotrim.cur[i] = 0;
+         }
+      }
+   }
+
+   return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_TrimCommandPool(VkDevice _device, VkCommandPool commandPool,
+                      VkCommandPoolTrimFlags flags)
+{
+   VK_FROM_HANDLE(panvk_cmd_pool, pool, commandPool);
+
+   vk_common_TrimCommandPool(_device, commandPool, flags);
+
+   if (panvk_cmd_pool_trim_enabled())
+      panvk_cmd_pool_release_free_bos(pool);
 }

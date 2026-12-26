@@ -79,7 +79,7 @@ pan_nir_load_va_desc(nir_builder *b, unsigned num_components, unsigned bit_size,
 }
 
 static inline nir_def *
-pan_nir_load_va_buf_cvt(nir_builder *b, nir_def *handle)
+pan_nir_load_va_buf_cvt_raw(nir_builder *b, nir_def *handle)
 {
    /* Dword 7 of the buffer descriptor type is unused by hardware and is
     * reserved for software to do whatever it wants with it.  By convention,
@@ -92,6 +92,80 @@ pan_nir_load_va_buf_cvt(nir_builder *b, nir_def *handle)
    cvt = nir_bcsel(b, nir_ieq_imm(b, cvt, 0), zero_cvt, cvt);
 
    return cvt;
+}
+
+static inline nir_def *
+pan_nir_load_va_buf_cvt(nir_builder *b, nir_def *handle)
+{
+   return nir_iand_imm(b, pan_nir_load_va_buf_cvt_raw(b, handle),
+                       ~PAN_BUF_CVT_TAG_MASK);
+}
+
+/* Load a texel from a Valhall buffer descriptor while preserving raw 32-bit
+ * payloads across float/uint/sint view-vs-shader type mismatches.
+ */
+static inline nir_def *
+pan_nir_load_va_buf_texel(nir_builder *b, unsigned num_components,
+                          unsigned bit_size, nir_def *addr,
+                          nir_def *handle, nir_alu_type dest_type)
+{
+   nir_def *raw_cvt = pan_nir_load_va_buf_cvt_raw(b, handle);
+   nir_def *cvt = nir_iand_imm(b, raw_cvt, ~PAN_BUF_CVT_TAG_MASK);
+
+   if (bit_size != 32)
+      return nir_load_global_cvt_pan(b, num_components, bit_size,
+                                     addr, cvt, dest_type);
+
+   unsigned alt_tags[2];
+   nir_alu_type alt_types[2];
+   switch (dest_type) {
+   case nir_type_float32:
+      alt_tags[0] = PAN_BUF_CVT_TAG_UINT;
+      alt_types[0] = nir_type_uint32;
+      alt_tags[1] = PAN_BUF_CVT_TAG_SINT;
+      alt_types[1] = nir_type_int32;
+      break;
+   case nir_type_uint32:
+      alt_tags[0] = PAN_BUF_CVT_TAG_FLOAT;
+      alt_types[0] = nir_type_float32;
+      alt_tags[1] = PAN_BUF_CVT_TAG_SINT;
+      alt_types[1] = nir_type_int32;
+      break;
+   case nir_type_int32:
+      alt_tags[0] = PAN_BUF_CVT_TAG_FLOAT;
+      alt_types[0] = nir_type_float32;
+      alt_tags[1] = PAN_BUF_CVT_TAG_UINT;
+      alt_types[1] = nir_type_uint32;
+      break;
+   default:
+      return nir_load_global_cvt_pan(b, num_components, bit_size,
+                                     addr, cvt, dest_type);
+   }
+
+   nir_def *tag = nir_ushr_imm(b, raw_cvt, PAN_BUF_CVT_TAG_SHIFT);
+   nir_def *v0, *v1, *v2;
+   nir_push_if(b, nir_ieq_imm(b, tag, alt_tags[0]));
+   {
+      v0 = nir_load_global_cvt_pan(b, num_components, bit_size,
+                                   addr, cvt, alt_types[0]);
+   }
+   nir_push_else(b, NULL);
+   {
+      nir_push_if(b, nir_ieq_imm(b, tag, alt_tags[1]));
+      {
+         v1 = nir_load_global_cvt_pan(b, num_components, bit_size,
+                                      addr, cvt, alt_types[1]);
+      }
+      nir_push_else(b, NULL);
+      {
+         v2 = nir_load_global_cvt_pan(b, num_components, bit_size,
+                                      addr, cvt, dest_type);
+      }
+      nir_pop_if(b, NULL);
+      v1 = nir_if_phi(b, v1, v2);
+   }
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, v0, v1);
 }
 
 static inline nir_def *

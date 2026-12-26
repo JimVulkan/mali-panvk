@@ -111,6 +111,11 @@ int pan_kmod_kbase_sync_merged_fd(const uint32_t *handles, unsigned count);
 /* Records that handles are signaled by submission seq of a CSF group. */
 void pan_kmod_kbase_sync_attach_csf(const uint32_t *handles, unsigned count, const void *group,
                                     uint64_t seq);
+/* Marks handles KS_SUBMITTED and attaches them to (group, seq) under a single lock. */
+void pan_kmod_kbase_sync_submit_csf(const uint32_t *handles, unsigned count, const void *group,
+                                    uint64_t seq);
+/* Detaches any pending sync objects referencing group before group teardown. */
+void pan_kmod_kbase_sync_detach_group(const void *group);
 /* True when every handle is signaled or pending on a submission of group; *seq is the latest of
  * those (0 for none), which a submission on the group can wait for on the GPU. */
 bool pan_kmod_kbase_sync_csf_wait_seq(const uint32_t *handles, unsigned count, const void *group,
@@ -159,7 +164,7 @@ struct pan_kmod_kbase_csf_group;
  * VK_EXT_map_memory_placed). kbase picks the address of every mapping of its own fd and refuses
  * a fixed one, so such a BO is a dma-buf from the system heap (or ION), imported into the
  * context, and CPU mappings are mappings of the dma-buf. Set in props.supported_bo_flags when
- * the device can do it; the allocation falls back to an ordinary BO when the heap refuses. */
+ * the device can do it; allocation fails rather than falling back to non-placeable memory. */
 #define PAN_KMOD_BO_FLAG_KBASE_PLACEABLE (1u << 30)
 
 struct pan_kmod_kbase_csf_group *
@@ -184,11 +189,15 @@ struct pan_kmod_kbase_cs_call {
 
 /* Writes the calls into the rings in order, then a completion signal on every queue that has a
  * call or is in signal_queue_mask, and kicks them. done runs on the kmod's event thread once all
- * of those queues are past it (ok = false if the group faulted). Returns the submission's
- * sequence number, 0 if nothing was submitted (done has not run then). */
+ * of those queues are past it (ok = false if the group faulted). prior_waits (or NULL) holds
+ * one queue mask per queue: queue q first waits, on the GPU, until every queue in
+ * prior_waits[q] is past all earlier submissions. Returns the submission's sequence number, 0
+ * if nothing was submitted (done has not run then). */
 uint64_t pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *group,
                                    const struct pan_kmod_kbase_cs_call *calls, unsigned nr_calls,
                                    uint32_t signal_queue_mask, uint64_t wait_seq,
+                                   const uint32_t *prior_waits,
+                                   const uint32_t *signal_handles, unsigned nr_signals,
                                    pan_kmod_kbase_done_cb done, void *data);
 
 /* Waits for the submission seq (0: the latest) to complete. False on timeout. */

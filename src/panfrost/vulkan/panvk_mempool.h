@@ -6,6 +6,8 @@
 #ifndef __PANVK_POOL_H__
 #define __PANVK_POOL_H__
 
+#include <string.h>
+
 #include "panvk_priv_bo.h"
 
 #include "kmod/pan_kmod.h"
@@ -14,24 +16,28 @@
 #include "util/list.h"
 #include "util/simple_mtx.h"
 
-/* What a BO pool keeps for reuse is bounded: an application that never trims its command pools
- * (DXVK does not) would otherwise hold the BOs of its heaviest frame, per command pool, for
- * good. BOs returned beyond the bound, and single BOs too big to be worth keeping, are freed. */
 #define PANVK_BO_POOL_MAX_RETAINED (16ull << 20)
 #define PANVK_BO_POOL_MAX_BO_SIZE  (4ull << 20)
 
 struct panvk_bo_pool {
    struct list_head free_bos;
-   /* Bytes in free_bos. */
-   uint64_t retained;
+
+   /* Set for a BO pool that command buffers of several command pools share (the
+    * device's, on CSF): protected by lock and capped at max_size bytes. */
+   bool shared;
+   simple_mtx_t lock;
+   uint64_t size, max_size;
 };
 
 static inline void
 panvk_bo_pool_init(struct panvk_bo_pool *bo_pool)
 {
+   memset(bo_pool, 0, sizeof(*bo_pool));
    list_inithead(&bo_pool->free_bos);
    bo_pool->retained = 0;
 }
+
+void panvk_bo_pool_init_shared(struct panvk_bo_pool *bo_pool, uint64_t max_size);
 
 void panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool);
 

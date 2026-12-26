@@ -13,9 +13,12 @@
 
 struct panvk_device;
 
-/* ARM gralloc's first private usage bit, and GRALLOC_USAGE_HW_COMPOSER. See panvk_android.c. */
-#define MALI_GRALLOC_USAGE_NO_AFBC (1u << 29)
-#define GRALLOC_USAGE_HW_COMPOSER  (1u << 11)
+/* ARM gralloc's first private usage bit, GRALLOC_USAGE_HW_COMPOSER, and SW access flags.
+ * See panvk_android.c. */
+#define MALI_GRALLOC_USAGE_NO_AFBC    (1u << 29)
+#define GRALLOC_USAGE_HW_COMPOSER     (1u << 11)
+#define GRALLOC_USAGE_SW_READ_RARELY  (1u << 1)
+#define GRALLOC_USAGE_SW_WRITE_RARELY (1u << 5)
 
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
 

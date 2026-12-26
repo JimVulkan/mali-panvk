@@ -13,6 +13,8 @@ panvk_per_arch(CmdBeginConditionalRendering2EXT)(
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
+
    assert(!cmdbuf->state.cond_render.enabled);
    cmdbuf->state.cond_render.enabled = true;
    cmdbuf->state.cond_render.addr =
@@ -33,6 +35,8 @@ VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdEndConditionalRenderingEXT)(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
 
    assert(cmdbuf->state.cond_render.enabled);
    cmdbuf->state.cond_render.enabled = false;

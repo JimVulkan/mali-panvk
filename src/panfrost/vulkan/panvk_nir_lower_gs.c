@@ -722,7 +722,7 @@ lower_emit_vertex(nir_builder *b, nir_intrinsic_instr *intr, struct lower_gs_sta
           * path to the tiler here yet. v9+ polygon mode carries the clip distances as plain vec4
           * slots (build_polygon_mode_gs). */
          if ((loc < VARYING_SLOT_VAR0 && loc != VARYING_SLOT_CLIP_DIST0 &&
-              loc != VARYING_SLOT_CLIP_DIST1) ||
+              loc != VARYING_SLOT_CLIP_DIST1 && loc != VARYING_SLOT_PSIZ) ||
              var->data.compact)
             continue;
 

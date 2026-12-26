@@ -980,6 +980,7 @@ bi_coalesce_collects(bi_context *ctx, unsigned first_reg)
 {
    bi_instr **def = calloc(first_reg, sizeof(*def));
    BITSET_WORD *skip = BITSET_CALLOC(first_reg);
+   BITSET_WORD *skip_dest = BITSET_CALLOC(first_reg);
    bi_index *rename = calloc(first_reg, sizeof(*rename));
    BITSET_WORD *pinned = BITSET_CALLOC(first_reg);
    bool any = false;
@@ -1009,8 +1010,10 @@ bi_coalesce_collects(bi_context *ctx, unsigned first_reg)
 
       if (fixed && I->op != BI_OPCODE_COLLECT_I32) {
          bi_foreach_ssa_src(I, s) {
-            if (I->src[s].value < first_reg)
+            if (I->src[s].value < first_reg) {
                BITSET_SET(skip, I->src[s].value);
+               BITSET_SET(skip_dest, I->src[s].value);
+            }
          }
       }
    }
@@ -1018,7 +1021,7 @@ bi_coalesce_collects(bi_context *ctx, unsigned first_reg)
    bi_foreach_instr_global(ctx, I) {
       if (I->op != BI_OPCODE_COLLECT_I32 || I->nr_srcs < 2 ||
           I->dest[0].value >= first_reg || I->dest[0].memory ||
-          BITSET_TEST(pinned, I->dest[0].value))
+          BITSET_TEST(skip_dest, I->dest[0].value))
          continue;
 
       bi_foreach_src(I, i) {
@@ -1058,7 +1061,7 @@ bi_coalesce_collects(bi_context *ctx, unsigned first_reg)
    }
 
    free(rename);
-   free(pinned);
+   free(skip_dest);
    free(skip);
    free(def);
    return any;
@@ -1478,6 +1481,10 @@ bi_ra_lower(bi_context *ctx, unsigned first_reg)
    squeeze_index(ctx);
 }
 
+#define BI_SPILL_HEADROOM             8
+#define BI_SPILL_HEADROOM_HIGH_DEMAND 16
+#define BI_SPILL_HIGH_DEMAND          128
+
 void
 bi_register_allocate(bi_context *ctx)
 {
@@ -1512,7 +1519,14 @@ bi_register_allocate(bi_context *ctx)
          if (ctx->inputs->is_blend)
             UNREACHABLE("Blend shaders may not spill");
 
-         bi_spill_ssa(ctx, regs_to_use);
+         unsigned spill_to = regs_to_use;
+         if (regs_to_use == BI_MAX_REGS) {
+            spill_to -= register_demand > BI_SPILL_HIGH_DEMAND
+                           ? BI_SPILL_HEADROOM_HIGH_DEMAND
+                           : BI_SPILL_HEADROOM;
+         }
+
+         bi_spill_ssa(ctx, spill_to);
          spill_count += bi_lower_spill(ctx, spill_count);
 
          /* By default, we use packed TLS addressing on Valhall.

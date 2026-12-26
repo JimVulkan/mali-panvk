@@ -116,7 +116,9 @@ bool valhall_can_merge_workgroups(nir_shader *nir);
       .has_pack_32_4x8 = true,                                                 \
                                                                                \
       .lower_doubles_options =                                                 \
-         nir_lower_dmod, /* TODO: Don't lower supported 64-bit operations */   \
+         nir_lower_drcp | nir_lower_dsqrt | nir_lower_drsq |                   \
+         nir_lower_ddiv | nir_lower_dmod | nir_lower_dceil |                   \
+         nir_lower_dsub | nir_lower_fp64_full_software,                        \
       .lower_int64_options = arch >= 9 ? ~(nir_lower_iadd64) : ~0,             \
       /* Lower 64-bit ops (notably the shifts used for pointer arithmetic)    \
        * ourselves, after nir_opt_load_store_vectorize. Letting the frontend  \
@@ -129,13 +131,13 @@ bool valhall_can_merge_workgroups(nir_shader *nir);
                                                                                \
       .has_ldexp = true,                                                       \
       .has_isub = true,                                                        \
+      .support_16bit_alu = true,                                               \
       .vectorize_vec2_16bit = true,                                            \
       .float_mul_add16 = nir_float_muladd_support_has_ffma |                   \
           nir_float_muladd_support_fuse,                                       \
       .float_mul_add32 = nir_float_muladd_support_has_ffma |                   \
           nir_float_muladd_support_fuse,                                       \
-      .float_mul_add64 = nir_float_muladd_support_has_ffma |                   \
-          nir_float_muladd_support_fuse,                                       \
+      .float_mul_add64 = 0,                                                    \
                                                                                \
       .lower_uniforms_to_ubo = true,                                           \
                                                                                \

@@ -108,6 +108,7 @@ struct panvk_descriptor_set_layout {
    VkDescriptorSetLayoutCreateFlagBits flags;
    unsigned desc_count;
    unsigned dyn_buf_count;
+   uint32_t immutable_sampler_count;
 
    /* Bitmask of which dynamic buffers are SSBOs */
    uint32_t dyn_ssbos;

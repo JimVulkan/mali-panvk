@@ -32,6 +32,7 @@
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <pthread.h>
@@ -147,8 +148,6 @@ union kbase_ioctl_mem_import {
 };
 #define KBASE_IOCTL_MEM_IMPORT                                                                    \
    _IOC(_IOC_READ | _IOC_WRITE, KBASE_IOCTL_TYPE, 22, 24)
-/* Huawei's JM kbase (Kirin 990, HarmonyOS 4.2) takes 32 bytes and gets ENOTTY on the other two
- * (mali-panvk PR 21, measured on a P40 Pro). */
 #define KBASE_IOCTL_MEM_IMPORT_32                                                                 \
    _IOC(_IOC_READ | _IOC_WRITE, KBASE_IOCTL_TYPE, 22, 32)
 #define KBASE_IOCTL_MEM_IMPORT_40                                                                 \
@@ -199,8 +198,43 @@ union kbase_ioctl_mem_import {
 #define KBASE_EXEC_ZONE_PAGES 0x100000ull
 
 /* CSF only: the r44p1 UAPI's bits 19 and 21. */
+#define BASE_MEM_IMPORT_SHARED        (1ull << 18)
 #define BASE_MEM_CSF_EVENT            (1ull << 19)
 #define BASE_MEM_UNCACHED_GPU         (1ull << 21)
+
+/* Memory group of an allocation, bits 25:22 of the flags. The vendor driver passes 0x180280f
+ * for its read/write buffers and asks for group 6 in CS_TILER_HEAP_INIT; MediaTek's memory
+ * group manager (mali_mgm_mt6989) gives that group the system level cache: DRAM reads answered
+ * within 128 cycles went from under 1% to about 17% of responses with it (measured in Wild
+ * Life), texture fetch stalls -10% and +2.9% fps in Deep Rock Galactic. A kernel whose memory
+ * group manager has fewer groups refuses it (the Pixel r44p1 tree declares 4): then group 0 is
+ * latched. KBASE_MEM_GROUP=<0-15> picks the group, for comparisons. */
+#define BASEP_MEM_GROUP_ID_SHIFT 22
+#define BASEP_MEM_GROUP_ID_MASK  (0xfull << BASEP_MEM_GROUP_ID_SHIFT)
+#define KBASE_MEM_GROUP_VENDOR   6
+
+static int kbase_mem_group_id = -1;
+
+static uint64_t
+kbase_mem_group(void)
+{
+   int group = p_atomic_read(&kbase_mem_group_id);
+   if (group < 0) {
+      const int64_t g = debug_get_num_option("KBASE_MEM_GROUP", KBASE_MEM_GROUP_VENDOR);
+      p_atomic_cmpxchg(&kbase_mem_group_id, -1,
+                       g >= 0 && g <= 15 ? (int)g : KBASE_MEM_GROUP_VENDOR);
+      group = p_atomic_read(&kbase_mem_group_id);
+   }
+   return group;
+}
+
+/* An allocation in our group failed and the same one in group 0 worked: keep group 0. */
+static void
+kbase_mem_group_refused(void)
+{
+   if (p_atomic_xchg(&kbase_mem_group_id, 0) > 0)
+      mesa_logw("kbase: the kernel refuses our memory group, using group 0");
+}
 
 /* ---- GPU property stream ------------------------------------------------------------------
  *
@@ -283,8 +317,6 @@ struct kbase_queue {
 
 struct kbase_kmod_dev {
    struct pan_kmod_dev base;
-   /* The tracking page this object mapped, MAP_FAILED if none. A dup()ed context maps none and
-    * must never unmap another object's. Closing the fd does not drop the VMA. */
    void *tracking_page;
    struct kbase_kmod_vm *vm;
    uint32_t next_handle;
@@ -312,16 +344,13 @@ struct kbase_kmod_bo {
    /* The mapping that FIXES gpu_va for an ordinary (SAME_VA) allocation, and whose lifetime is
     * the allocation's. NULL for an executable one, whose address comes from the kernel. */
    void *anchor;
-   bool exec;
-   /* PAN_KMOD_BO_FLAG_KBASE_PLACEABLE: the dma-buf behind the BO, which CPU mappings map. */
-   bool placeable;
+   size_t anchor_size;
    int dmabuf_fd;
+   bool exec;
+   bool placeable;
 };
 
-static int kbase_dmabuf_alloc(uint64_t size);
 static bool kbase_dmabuf_available(void);
-static void *kbase_import_dmabuf(struct pan_kmod_dev *dev, int fd, uint64_t size, bool own,
-                                 uint64_t *pages);
 
 struct kbase_kmod_vm {
    struct pan_kmod_vm base;
@@ -453,8 +482,6 @@ kbase_kmod_query_props(int fd, struct pan_kmod_dev_props *props, uint32_t *js0_f
     * read of GPU output went through an uncached mapping. */
    props->supported_bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
 
-   /* Memory that can be mapped at a fixed address, when there is a dma-buf heap to take it from
-    * (kbase_dmabuf_init). */
    if (kbase_dmabuf_available())
       props->supported_bo_flags |= PAN_KMOD_BO_FLAG_KBASE_PLACEABLE;
 
@@ -463,7 +490,11 @@ kbase_kmod_query_props(int fd, struct pan_kmod_dev_props *props, uint32_t *js0_f
     * than a field nobody filled in. MEDIUM only: the JM backend does not hook up the
     * other priorities anyway (panvk filters them itself for arch < 10), and claiming a
     * priority kbase has not been asked for would be inventing a capability. */
-   props->allowed_group_priorities_mask = PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM;
+   props->allowed_group_priorities_mask =
+      PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM |
+      PAN_KMOD_GROUP_ALLOW_PRIORITY_LOW |
+      PAN_KMOD_GROUP_ALLOW_PRIORITY_HIGH |
+      PAN_KMOD_GROUP_ALLOW_PRIORITY_REALTIME;
 
 #if defined(__aarch64__)
    /* The GPU's SYSTEM_TIMESTAMP (what a WRITE_VALUE job stores) is the SoC's system counter, the
@@ -666,275 +697,13 @@ kbase_kmod_dev_query_user_va_range(const struct pan_kmod_dev *dev)
  * pan_kmod still wants a u32 handle to key its BO table on, so one is synthesised per device.
  */
 
-static struct pan_kmod_bo *
-kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, uint64_t size,
-                    uint32_t flags)
-{
-   struct kbase_kmod_dev *kbase_dev = container_of(dev, struct kbase_kmod_dev, base);
-
-   /* Nothing in the captured traffic shows how to ask for a GPU-uncached mapping on the JM
-    * kernels, and guessing a flag bit there would be silently wrong rather than loudly. Refuse, as
-    * panfrost_kmod does. The CSF UAPI has it (BASE_MEM_UNCACHED_GPU). */
-   if ((flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED) && !kbase_dev->csf)
-      return NULL;
-
-   const bool exec = flags & PAN_KMOD_BO_FLAG_EXECUTABLE;
-   const bool grow = !exec && (flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT);
-
-   struct kbase_kmod_bo *bo = pan_kmod_dev_alloc(dev, sizeof(*bo));
-   if (!bo)
-      return NULL;
-
-   const uint64_t pages = DIV_ROUND_UP(size, 4096);
-
-   if ((flags & PAN_KMOD_BO_FLAG_KBASE_PLACEABLE) && !exec && !grow) {
-      const int fd = kbase_dmabuf_alloc(pages * 4096);
-      uint64_t imported_pages = 0;
-      void *anchor =
-         fd >= 0 ? kbase_import_dmabuf(dev, fd, pages * 4096, true, &imported_pages) : NULL;
-      if (anchor) {
-         bo->exec = false;
-         bo->anchor = anchor;
-         bo->gpu_va = (uint64_t)(uintptr_t)anchor;
-         bo->placeable = true;
-         bo->dmabuf_fd = fd;
-         /* The size asked for, not the import's: a heap may round the dma-buf up. */
-         pan_kmod_bo_init(&bo->base, dev, exclusive_vm, pages * 4096, flags,
-                          p_atomic_inc_return(&kbase_dev->next_handle));
-         return &bo->base;
-      }
-      if (fd >= 0)
-         close(fd);
-      /* An ordinary BO then: it works for everything but a placed mapping. */
-   }
-   flags &= ~PAN_KMOD_BO_FLAG_KBASE_PLACEABLE;
-
-   union kbase_ioctl_mem_alloc req = {
-      .in = {
-         .va_pages = pages,
-         .commit_pages = grow ? MIN2(pages, KBASE_GROW_INITIAL_PAGES) : pages,
-         .extension = grow ? KBASE_GROW_STEP_PAGES : 0,
-         .flags = exec ? KBASE_MEM_FLAGS_EXEC
-                       : KBASE_MEM_FLAGS_RW | (grow ? BASE_MEM_GROW_ON_GPF : 0) |
-                            ((flags & PAN_KMOD_BO_FLAG_WB_MMAP) ? BASE_MEM_CACHED_CPU : 0),
-      },
-   };
-
-   /* Not CSF_EVENT memory, although a queue descheduled while waiting on a sync object is
-    * only resumed by kbase re-reading that object through the permanent kernel mapping such
-    * memory has: kbase makes CSF_EVENT memory GPU-uncached on a system that is not fully
-    * coherent, and the tiler does not work out of it (a draw rasterised nothing, every
-    * descriptor and the vertex data in it; a plain BO draws). PanVK's waits are on queues of the
-    * same group, one of which is making progress, so the group is not idle while they wait. */
-   if (kbase_dev->csf && !exec && (flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED))
-      req.in.flags |= BASE_MEM_UNCACHED_GPU;
-
-   /* Sync objects: CSF_EVENT, in exactly the shape csfring allocated its seqnos with (kbase adds
-    * CACHED_CPU and COHERENT_SYSTEM itself, and refuses the vendor's RW shape with the flag). */
-   if (kbase_dev->csf && !exec && !grow && (flags & PAN_KMOD_BO_FLAG_KBASE_SYNC))
-      req.in.flags = 0xfull | BASE_MEM_SAME_VA | BASE_MEM_CSF_EVENT;
-
-   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req)) {
-      mesa_loge("kbase: MEM_ALLOC of %" PRIu64 " pages, flags 0x%" PRIx64 ", failed (err=%d)",
-                pages, (uint64_t)req.in.flags, errno);
-      pan_kmod_dev_free(dev, bo);
-      return NULL;
-   }
-
-   bo->exec = exec;
-   bo->anchor = NULL;
-
-   if (exec) {
-      /* The exec zone hands back the address itself. Leave the mapping to whoever wants one:
-       * this zone allows only a single mmap, so taking an anchor here would spend it. */
-      bo->gpu_va = req.out.gpu_va;
-   } else {
-      /* req.out.gpu_va is a cookie. Spend it on the anchor, and the address that comes back is
-       * the GPU VA. The anchor is never unmapped before bo_free, because unmapping it frees the
-       * allocation. */
-      void *anchor = mmap(NULL, pages * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
-                          (off_t)req.out.gpu_va);
-      if (anchor == MAP_FAILED) {
-         mesa_loge("kbase: could not map the anchor for cookie 0x%" PRIx64 " (err=%d)",
-                   (uint64_t)req.out.gpu_va, errno);
-         pan_kmod_dev_free(dev, bo);
-         return NULL;
-      }
-      bo->anchor = anchor;
-      bo->gpu_va = (uint64_t)(uintptr_t)anchor;
-   }
-
-   pan_kmod_bo_init(&bo->base, dev, exclusive_vm, pages * 4096, flags,
-                    p_atomic_inc_return(&kbase_dev->next_handle));
-   return &bo->base;
-}
-
-static void
-kbase_kmod_bo_free(struct pan_kmod_bo *bo)
-{
-   struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
-
-   if (kbase_bo->exec) {
-      struct kbase_ioctl_mem_free req = {.gpu_addr = kbase_bo->gpu_va};
-      if (pan_kmod_ioctl(bo->dev->fd, KBASE_IOCTL_MEM_FREE, &req))
-         mesa_loge("kbase: MEM_FREE(0x%" PRIx64 ") failed (err=%d)", kbase_bo->gpu_va, errno);
-   } else if (kbase_bo->anchor) {
-      /* Dropping the anchor IS the free for a SAME_VA region. MEM_FREE refuses these. */
-      if (munmap(kbase_bo->anchor, bo->size))
-         mesa_loge("kbase: releasing the anchor at %p failed (err=%d)", kbase_bo->anchor, errno);
-
-   }
-   if (kbase_bo->placeable)
-      close(kbase_bo->dmabuf_fd);
-
-   pan_kmod_dev_free(bo->dev, kbase_bo);
-}
-
-static void *
-kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr)
-{
-   /* Both zones map at offset = the BO's GPU VA. For an exec BO that is the address the kernel
-    * returned; for an ordinary one it is the anchor's address, and mapping it again yields a
-    * second CPU view of the same memory. */
-   const struct kbase_kmod_bo *kbo = container_of(bo, struct kbase_kmod_bo, base);
-
-   /* A placeable BO is mapped through its dma-buf, which takes MAP_FIXED; kbase's fd does not. */
-   if (kbo->placeable)
-      return os_mmap(host_addr, bo->size, prot, flags, kbo->dmabuf_fd, 0);
-
-   const off_t offset = kbo->gpu_va;
-   return os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, offset);
-}
-
-static int
-kbase_kmod_bo_export(struct pan_kmod_bo *bo)
-{
-   /* kbase memory has no dma-buf of its own to hand out; a BO that was allocated as a dma-buf and
-    * imported (PAN_KMOD_BO_FLAG_KBASE_PLACEABLE) hands out that one. */
-   struct kbase_kmod_bo *kbo = container_of(bo, struct kbase_kmod_bo, base);
-   if (kbo->placeable)
-      return os_dupfd_cloexec(kbo->dmabuf_fd);
-   mesa_loge("kbase: bo_export of a BO that is not a dma-buf");
-   return -1;
-}
-
-static bool
-kbase_kmod_bo_wait(struct pan_kmod_bo *bo, int64_t timeout_ns, bool for_read_only_access)
-{
-   /* NOT IMPLEMENTED, and deliberately reported rather than faked as success. kbase expresses
-    * completion through job atoms and its own fence fds, not through a per-BO wait, so this
-    * needs the submission path before it can mean anything. Returning true here would turn a
-    * missing sync into silent corruption. */
-   mesa_loge("kbase: bo_wait is not implemented yet");
-   return false;
-}
-
-/* Imports a dma-buf of at least size bytes and takes the anchor mapping, whose address is the
- * GPU VA. Returns NULL on failure. */
-static void *
-kbase_import_dmabuf(struct pan_kmod_dev *dev, int fd, uint64_t size, bool own,
-                    uint64_t *pages_out)
-{
-   /* CPU and GPU read/write, SAME_VA. On JM, not COHERENT_LOCAL for a buffer from elsewhere:
-    * that is a property of memory kbase allocates, and an import is the exporter's. A dma-buf of
-    * our own that stands in for an ordinary BO (own) asks for it as an ordinary BO does, and
-    * goes without where kbase refuses it on an import.
-    *
-    * CSF parts (G615/G720 on MediaTek kbase with coherency off) take a SHAREABILITY_FAULT (0x88)
-    * on a dma-buf imported without inner shareability, so they ask for a shared, locally
-    * coherent import first (the vendor's 0x4080f plus SAME_VA, which 64-bit kbase forces
-    * anyway) and fall back to the JM flags where kbase refuses those. Each list is tried from
-    * the first candidate the kernel accepted before. */
-   const bool csf = container_of(dev, struct kbase_kmod_dev, base)->csf;
-   const uint64_t base_flags = 0xfull | BASE_MEM_SAME_VA;
-   const uint64_t csf_cands[] = {
-      base_flags | BASE_MEM_COHERENT_LOCAL | BASE_MEM_IMPORT_SHARED,
-      base_flags | BASE_MEM_COHERENT_LOCAL,
-      base_flags,
-   };
-   const uint64_t own_cands[] = {base_flags | BASE_MEM_COHERENT_LOCAL, base_flags};
-   const uint64_t foreign_cands[] = {base_flags};
-   const uint64_t *cands = csf ? csf_cands : own ? own_cands : foreign_cands;
-   const unsigned nr_cands = csf ? ARRAY_SIZE(csf_cands)
-                             : own ? ARRAY_SIZE(own_cands) : ARRAY_SIZE(foreign_cands);
-   /* The MEM_IMPORT size this kernel takes, found on the first ENOTTY: 24, 40 or 32. */
-   static const unsigned long import_reqs[] = {
-      KBASE_IOCTL_MEM_IMPORT, KBASE_IOCTL_MEM_IMPORT_40, KBASE_IOCTL_MEM_IMPORT_32};
-   static unsigned import_req;
-   static unsigned first_cand[3];
-   unsigned *first = &first_cand[csf ? 0 : own ? 1 : 2];
-   int dmabuf = fd;
-   union kbase_ioctl_mem_import req;
-   int ret = -1;
-
-   for (unsigned i = p_atomic_read(first); i < nr_cands; i++) {
-      memset(&req, 0, sizeof(req));
-      req.in.flags = cands[i];
-      req.in.phandle = (uint64_t)(uintptr_t)&dmabuf;
-      req.in.type = BASE_MEM_IMPORT_TYPE_UMM;
-      const unsigned cur = p_atomic_read(&import_req);
-      ret = pan_kmod_ioctl(dev->fd, import_reqs[cur], &req);
-      for (unsigned r = cur + 1; ret && errno == ENOTTY && r < ARRAY_SIZE(import_reqs); r++) {
-         memset(&req, 0, sizeof(req));
-         req.in.flags = cands[i];
-         req.in.phandle = (uint64_t)(uintptr_t)&dmabuf;
-         req.in.type = BASE_MEM_IMPORT_TYPE_UMM;
-         ret = pan_kmod_ioctl(dev->fd, import_reqs[r], &req);
-         if (!ret)
-            p_atomic_set(&import_req, r);
-      }
-      if (!ret) {
-         p_atomic_set(first, i);
-         if (debug_get_bool_option("KBASE_CSF_DEBUG", false))
-            mesa_logi("kbase: MEM_IMPORT flags 0x%" PRIx64 " -> 0x%" PRIx64, cands[i],
-                      (uint64_t)req.out.flags);
-         break;
-      }
-   }
-   if (ret) {
-      mesa_loge("kbase: MEM_IMPORT of dma-buf fd %d failed (err=%d)", fd, errno);
-      return NULL;
-   }
-
-   const uint64_t pages = req.out.va_pages;
-   if (!(req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) || pages * 4096 < size) {
-      mesa_loge("kbase: MEM_IMPORT returned flags 0x%" PRIx64 ", %" PRIu64 " pages for %" PRIu64
-                " bytes; only a SAME_VA import is handled",
-                (uint64_t)req.out.flags, pages, size);
-      return NULL;
-   }
-
-   void *anchor = mmap(NULL, pages * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
-                       (off_t)req.out.gpu_va);
-   if (anchor == MAP_FAILED) {
-      mesa_loge("kbase: could not map the imported cookie 0x%" PRIx64 " (err=%d)",
-                (uint64_t)req.out.gpu_va, errno);
-      return NULL;
-   }
-   *pages_out = pages;
-   return anchor;
-}
-
-/* ---- dma-bufs for placeable BOs ----------------------------------------------------------------
- *
- * Where PAN_KMOD_BO_FLAG_KBASE_PLACEABLE memory comes from. The CPU mapping of an ordinary BO is
- * not cached (kbase maps it write-combined), which is what makes the memory coherent with a GPU
- * that does not snoop CPU caches, so the same is wanted here:
- *
- *   - /dev/dma_heap/system-uncached, the Android kernels' uncached system heap (5.10 and later);
- *   - /dev/ion (4.12 to 5.4 ABI: ION_IOC_ALLOC returns an fd), system heap without
- *     ION_FLAG_CACHED, which ION maps write-combined;
- *   - /dev/ion with the older handle ABI (ALLOC, SHARE, FREE), same flags;
- *   - /dev/dma_heap/system last. Its mappings are cached: right where the GPU is coherent with
- *     the CPU, and elsewhere what the CPU wrote reaches the GPU when the cache lets go of it.
- */
-struct kbase_dma_heap_alloc {
+struct kbase_dma_heap_allocation_data {
    uint64_t len;
    uint32_t fd;
    uint32_t fd_flags;
    uint64_t heap_flags;
 };
-#define KBASE_DMA_HEAP_IOCTL_ALLOC _IOWR('H', 0x0, struct kbase_dma_heap_alloc)
+#define KBASE_DMA_HEAP_IOCTL_ALLOC _IOWR('H', 0x0, struct kbase_dma_heap_allocation_data)
 
 struct kbase_ion_alloc {
    uint64_t len;
@@ -998,7 +767,7 @@ kbase_dmabuf_alloc_from(enum kbase_dmabuf_source source, int fd, uint32_t ion_ma
 {
    switch (source) {
    case KBASE_DMABUF_HEAP: {
-      struct kbase_dma_heap_alloc req = {.len = size, .fd_flags = O_RDWR | O_CLOEXEC};
+      struct kbase_dma_heap_allocation_data req = {.len = size, .fd_flags = O_RDWR | O_CLOEXEC};
       return ioctl(fd, KBASE_DMA_HEAP_IOCTL_ALLOC, &req) ? -1 : (int)req.fd;
    }
    case KBASE_DMABUF_ION: {
@@ -1055,8 +824,6 @@ kbase_dmabuf_init(void)
                return;
          }
       } else {
-         /* The handle ABI. Heap ids are the vendor's: MediaTek's multimedia heap is 10, the
-          * system heap of the others is 0 or 25 (Qualcomm). */
          static const uint8_t ids[] = {10, 0, 25};
          for (unsigned i = 0; i < ARRAY_SIZE(ids); i++) {
             if (kbase_dmabuf_try(KBASE_DMABUF_ION_LEGACY, fd, 1u << ids[i]))
@@ -1085,8 +852,45 @@ kbase_dmabuf_available(void)
 }
 
 static int
-kbase_dmabuf_alloc(uint64_t size)
+kbase_alloc_dmabuf_from(int *cached_fd, const char *path, uint64_t size)
 {
+   int heap_fd = __atomic_load_n(cached_fd, __ATOMIC_ACQUIRE);
+   if (heap_fd == -2) {
+      int fd = open(path, O_RDONLY | O_CLOEXEC);
+      if (fd < 0)
+         fd = -1;
+      int expected = -2;
+      if (!__atomic_compare_exchange_n(cached_fd, &expected, fd, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+         if (fd >= 0)
+            close(fd);
+      }
+      heap_fd = __atomic_load_n(cached_fd, __ATOMIC_ACQUIRE);
+   }
+   if (heap_fd < 0)
+      return -1;
+
+   struct kbase_dma_heap_allocation_data req = {
+      .len = size,
+      .fd_flags = O_RDWR | O_CLOEXEC,
+      .heap_flags = 0,
+   };
+   if (ioctl(heap_fd, KBASE_DMA_HEAP_IOCTL_ALLOC, &req) < 0)
+      return -1;
+   return (int)req.fd;
+}
+
+static int
+kbase_alloc_dmabuf(uint64_t size, bool wb_mmap)
+{
+   static int cached_heap_fd = -2;
+
+   if (wb_mmap) {
+      int fd = kbase_alloc_dmabuf_from(&cached_heap_fd, "/dev/dma_heap/system", size);
+      if (fd >= 0)
+         return fd;
+   }
+
    if (!kbase_dmabuf_available())
       return -1;
    const int fd = kbase_dmabuf_alloc_from(kbase_dmabuf.source, kbase_dmabuf.fd,
@@ -1096,14 +900,299 @@ kbase_dmabuf_alloc(uint64_t size)
    return fd;
 }
 
-/* Called with dev->handle_to_bo.lock held. kbase has no handle namespace a dma-buf maps back
- * to, so every import is a new BO, registered under a handle of ours. */
+static bool
+kbase_import_dmabuf_into_bo(struct pan_kmod_dev *dev, struct kbase_kmod_bo *bo,
+                            int fd, uint64_t min_size, uint32_t flags,
+                            bool own, uint64_t *out_pages)
+{
+   struct kbase_kmod_dev *kbase_dev = container_of(dev, struct kbase_kmod_dev, base);
+   const bool csf = kbase_dev->csf;
+   uint64_t base_flags = 0xfull | BASE_MEM_SAME_VA;
+   if (flags & PAN_KMOD_BO_FLAG_WB_MMAP)
+      base_flags |= BASE_MEM_CACHED_CPU;
+   if (csf && (flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED))
+      base_flags |= BASE_MEM_UNCACHED_GPU;
+
+   const uint64_t csf_cands[] = {
+      base_flags | BASE_MEM_COHERENT_LOCAL | BASE_MEM_IMPORT_SHARED,
+      base_flags | BASE_MEM_COHERENT_LOCAL,
+      base_flags,
+   };
+   const uint64_t own_cands[] = {base_flags | BASE_MEM_COHERENT_LOCAL, base_flags};
+   const uint64_t foreign_cands[] = {base_flags};
+   const uint64_t *cands = csf ? csf_cands : own ? own_cands : foreign_cands;
+   const unsigned nr_cands = csf ? ARRAY_SIZE(csf_cands)
+                             : own ? ARRAY_SIZE(own_cands) : ARRAY_SIZE(foreign_cands);
+
+   static const unsigned long import_reqs[] = {
+      KBASE_IOCTL_MEM_IMPORT, KBASE_IOCTL_MEM_IMPORT_40, KBASE_IOCTL_MEM_IMPORT_32};
+   static unsigned import_req;
+   static unsigned first_cand[3];
+   unsigned *first = &first_cand[csf ? 0 : own ? 1 : 2];
+
+   int dmabuf = fd;
+   union kbase_ioctl_mem_import req;
+   int ret = -1;
+
+   for (unsigned i = p_atomic_read(first); i < nr_cands; i++) {
+      memset(&req, 0, sizeof(req));
+      req.in.flags = cands[i];
+      req.in.phandle = (uint64_t)(uintptr_t)&dmabuf;
+      req.in.type = BASE_MEM_IMPORT_TYPE_UMM;
+      const unsigned cur = p_atomic_read(&import_req);
+      ret = pan_kmod_ioctl(dev->fd, import_reqs[cur], &req);
+      for (unsigned r = cur + 1; ret && errno == ENOTTY && r < ARRAY_SIZE(import_reqs); r++) {
+         memset(&req, 0, sizeof(req));
+         req.in.flags = cands[i];
+         req.in.phandle = (uint64_t)(uintptr_t)&dmabuf;
+         req.in.type = BASE_MEM_IMPORT_TYPE_UMM;
+         ret = pan_kmod_ioctl(dev->fd, import_reqs[r], &req);
+         if (!ret)
+            p_atomic_set(&import_req, r);
+      }
+      if (!ret) {
+         p_atomic_set(first, i);
+         if (debug_get_bool_option("KBASE_CSF_DEBUG", false))
+            mesa_logi("kbase: MEM_IMPORT flags 0x%" PRIx64 " -> 0x%" PRIx64, cands[i],
+                      (uint64_t)req.out.flags);
+         break;
+      }
+   }
+   if (ret)
+      return false;
+
+   const uint64_t pages = req.out.va_pages;
+   if (!(req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) ||
+       pages * 4096 < min_size) {
+      mesa_loge("kbase: MEM_IMPORT returned flags 0x%" PRIx64 ", %" PRIu64 " pages for %" PRIu64
+                " bytes; only a SAME_VA import is handled",
+                (uint64_t)req.out.flags, pages, min_size);
+      return false;
+   }
+
+   void *anchor = mmap(NULL, pages * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
+                       (off_t)req.out.gpu_va);
+   if (anchor == MAP_FAILED) {
+      mesa_loge("kbase: could not map the imported cookie 0x%" PRIx64 " (err=%d)",
+                (uint64_t)req.out.gpu_va, errno);
+      return false;
+   }
+
+   bo->exec = false;
+   bo->anchor = anchor;
+   bo->anchor_size = pages * 4096;
+   bo->gpu_va = (uint64_t)(uintptr_t)anchor;
+   if (out_pages)
+      *out_pages = pages;
+   return true;
+}
+
 static struct pan_kmod_bo *
-kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
+kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, uint64_t size,
+                    uint32_t flags)
 {
    struct kbase_kmod_dev *kbase_dev = container_of(dev, struct kbase_kmod_dev, base);
 
-   const off_t size = lseek(fd, 0, SEEK_END);
+   /* Nothing in the captured traffic shows how to ask for a GPU-uncached mapping on the JM
+    * kernels, and guessing a flag bit there would be silently wrong rather than loudly. Refuse, as
+    * panfrost_kmod does. The CSF UAPI has it (BASE_MEM_UNCACHED_GPU). */
+   if ((flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED) && !kbase_dev->csf)
+      return NULL;
+
+   const bool exec = flags & PAN_KMOD_BO_FLAG_EXECUTABLE;
+   const bool grow = !exec && (flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT);
+   const bool want_placeable = (flags & PAN_KMOD_BO_FLAG_KBASE_PLACEABLE) != 0;
+
+   struct kbase_kmod_bo *bo = pan_kmod_dev_alloc(dev, sizeof(*bo));
+   if (!bo)
+      return NULL;
+
+   bo->dmabuf_fd = -1;
+   bo->placeable = false;
+   bo->anchor_size = 0;
+   const uint64_t pages = DIV_ROUND_UP(size, 4096);
+
+   if (want_placeable && (exec || grow)) {
+      pan_kmod_dev_free(dev, bo);
+      return NULL;
+   }
+
+   if (!exec && !grow &&
+       (flags & (PAN_KMOD_BO_FLAG_KBASE_PLACEABLE | PAN_KMOD_BO_FLAG_DMABUF))) {
+      const bool wb_mmap = flags & PAN_KMOD_BO_FLAG_WB_MMAP;
+      int dmabuf_fd = kbase_alloc_dmabuf(pages * 4096, wb_mmap);
+      if (dmabuf_fd >= 0) {
+         uint64_t imported_pages = 0;
+         if (kbase_import_dmabuf_into_bo(dev, bo, dmabuf_fd, pages * 4096,
+                                         flags, true, &imported_pages)) {
+            bo->placeable = true;
+            bo->dmabuf_fd = dmabuf_fd;
+            pan_kmod_bo_init(&bo->base, dev, exclusive_vm,
+                             pages * 4096, flags,
+                             p_atomic_inc_return(&kbase_dev->next_handle));
+            return &bo->base;
+         }
+         close(dmabuf_fd);
+      }
+      if (want_placeable) {
+         pan_kmod_dev_free(dev, bo);
+         return NULL;
+      }
+   }
+   flags &= ~(PAN_KMOD_BO_FLAG_KBASE_PLACEABLE | PAN_KMOD_BO_FLAG_DMABUF);
+
+   union kbase_ioctl_mem_alloc req = {
+      .in = {
+         .va_pages = pages,
+         .commit_pages = grow ? MIN2(pages, KBASE_GROW_INITIAL_PAGES) : pages,
+         .extension = grow ? KBASE_GROW_STEP_PAGES : 0,
+         .flags = exec ? KBASE_MEM_FLAGS_EXEC
+                       : KBASE_MEM_FLAGS_RW | (grow ? BASE_MEM_GROW_ON_GPF : 0) |
+                            (kbase_mem_group() << BASEP_MEM_GROUP_ID_SHIFT) |
+                            ((flags & PAN_KMOD_BO_FLAG_WB_MMAP) ? BASE_MEM_CACHED_CPU : 0),
+      },
+   };
+
+   /* Not CSF_EVENT memory, although a queue descheduled while waiting on a sync object is
+    * only resumed by kbase re-reading that object through the permanent kernel mapping such
+    * memory has: kbase makes CSF_EVENT memory GPU-uncached on a system that is not fully
+    * coherent, and the tiler does not work out of it (a draw rasterised nothing, every
+    * descriptor and the vertex data in it; a plain BO draws). PanVK's waits are on queues of the
+    * same group, one of which is making progress, so the group is not idle while they wait. */
+   if (kbase_dev->csf && !exec && (flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED))
+      req.in.flags |= BASE_MEM_UNCACHED_GPU;
+
+   /* Sync objects: CSF_EVENT, in exactly the shape csfring allocated its seqnos with (kbase adds
+    * CACHED_CPU and COHERENT_SYSTEM itself, and refuses the vendor's RW shape with the flag). */
+   if (kbase_dev->csf && !exec && !grow && (flags & PAN_KMOD_BO_FLAG_KBASE_SYNC))
+      req.in.flags = 0xfull | BASE_MEM_SAME_VA | BASE_MEM_CSF_EVENT;
+
+   const union kbase_ioctl_mem_alloc first = req;
+   int ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req);
+   if (ret && (first.in.flags & BASEP_MEM_GROUP_ID_MASK)) {
+      req = first;
+      req.in.flags &= ~BASEP_MEM_GROUP_ID_MASK;
+      ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req);
+      if (!ret)
+         kbase_mem_group_refused();
+   }
+   if (ret) {
+      mesa_loge("kbase: MEM_ALLOC of %" PRIu64 " pages, flags 0x%" PRIx64 ", failed (err=%d)",
+                pages, (uint64_t)req.in.flags, errno);
+      pan_kmod_dev_free(dev, bo);
+      return NULL;
+   }
+
+   bo->exec = exec;
+   bo->anchor = NULL;
+
+   if (exec) {
+      /* The exec zone hands back the address itself. Leave the mapping to whoever wants one:
+       * this zone allows only a single mmap, so taking an anchor here would spend it. */
+      bo->gpu_va = req.out.gpu_va;
+   } else {
+      /* req.out.gpu_va is a cookie. Spend it on the anchor, and the address that comes back is
+       * the GPU VA. The anchor is never unmapped before bo_free, because unmapping it frees the
+       * allocation. */
+      void *anchor = mmap(NULL, pages * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
+                          (off_t)req.out.gpu_va);
+      if (anchor == MAP_FAILED) {
+         mesa_loge("kbase: could not map the anchor for cookie 0x%" PRIx64 " (err=%d)",
+                   (uint64_t)req.out.gpu_va, errno);
+         pan_kmod_dev_free(dev, bo);
+         return NULL;
+      }
+      bo->anchor = anchor;
+      bo->anchor_size = pages * 4096;
+      bo->gpu_va = (uint64_t)(uintptr_t)anchor;
+   }
+
+   pan_kmod_bo_init(&bo->base, dev, exclusive_vm, pages * 4096, flags,
+                    p_atomic_inc_return(&kbase_dev->next_handle));
+   return &bo->base;
+}
+
+static void
+kbase_kmod_bo_free(struct pan_kmod_bo *bo)
+{
+   struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
+
+   if (kbase_bo->exec) {
+      struct kbase_ioctl_mem_free req = {.gpu_addr = kbase_bo->gpu_va};
+      if (pan_kmod_ioctl(bo->dev->fd, KBASE_IOCTL_MEM_FREE, &req))
+         mesa_loge("kbase: MEM_FREE(0x%" PRIx64 ") failed (err=%d)", kbase_bo->gpu_va, errno);
+   } else if (kbase_bo->anchor) {
+      /* Dropping the anchor IS the free for a SAME_VA region. MEM_FREE refuses these. */
+      const size_t unmap_sz = kbase_bo->anchor_size ? kbase_bo->anchor_size : bo->size;
+      if (munmap(kbase_bo->anchor, unmap_sz))
+         mesa_loge("kbase: releasing the anchor at %p failed (err=%d)", kbase_bo->anchor, errno);
+
+   }
+   if (kbase_bo->placeable)
+      close(kbase_bo->dmabuf_fd);
+
+   if (kbase_bo->dmabuf_fd >= 0)
+      close(kbase_bo->dmabuf_fd);
+
+   pan_kmod_dev_free(bo->dev, kbase_bo);
+}
+
+static void *
+kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr)
+{
+   struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
+   if (kbase_bo->dmabuf_fd >= 0)
+      return os_mmap(host_addr, bo->size, prot, flags, kbase_bo->dmabuf_fd, 0);
+
+   /* Both zones map at offset = the BO's GPU VA. For an exec BO that is the address the kernel
+    * returned; for an ordinary one it is the anchor's address, and mapping it again yields a
+    * second CPU view of the same memory. */
+   const off_t offset = kbase_bo->gpu_va;
+   return os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, offset);
+}
+
+static int
+kbase_kmod_bo_export(struct pan_kmod_bo *bo)
+{
+   struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
+   if (kbase_bo->dmabuf_fd >= 0) {
+      int fd = fcntl(kbase_bo->dmabuf_fd, F_DUPFD_CLOEXEC, 0);
+      if (fd >= 0) {
+         bo->flags |= PAN_KMOD_BO_FLAG_EXPORTED;
+         return fd;
+      }
+   }
+
+   /* kbase memory has no dma-buf of its own to hand out. */
+   mesa_loge("kbase: bo_export is not implemented");
+   return -1;
+}
+
+static bool
+kbase_kmod_bo_wait(struct pan_kmod_bo *bo, int64_t timeout_ns, bool for_read_only_access)
+{
+   /* NOT IMPLEMENTED, and deliberately reported rather than faked as success. kbase expresses
+    * completion through job atoms and its own fence fds, not through a per-BO wait, so this
+    * needs the submission path before it can mean anything. Returning true here would turn a
+    * missing sync into silent corruption. */
+   mesa_loge("kbase: bo_wait is not implemented yet");
+   return false;
+}
+
+/* Imports a dma-buf of at least size bytes and takes the anchor mapping, whose address is the
+ * GPU VA. Returns NULL on failure. */
+static void *
+kbase_import_dmabuf(struct pan_kmod_dev *dev, int fd, uint64_t size, bool own,
+                    uint64_t *pages_out)
+{
+   struct kbase_kmod_dev *kbase_dev = container_of(dev, struct kbase_kmod_dev, base);
+
+   off_t size = lseek(fd, 0, SEEK_END);
+   if (size <= 0) {
+      struct stat st;
+      if (fstat(fd, &st) == 0 && st.st_size > 0)
+         size = st.st_size;
+   }
    if (size <= 0) {
       mesa_loge("kbase: invalid dmabuf size");
       return NULL;
@@ -1113,16 +1202,15 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
    if (!bo)
       return NULL;
 
+   bo->dmabuf_fd = -1;
+   bo->placeable = false;
+   bo->anchor_size = 0;
    uint64_t pages = 0;
-   void *anchor = kbase_import_dmabuf(dev, fd, size, false, &pages);
-   if (!anchor) {
-      pan_kmod_dev_free(dev, bo);
+   if (!kbase_import_dmabuf_into_bo(dev, bo, fd, size, 0, false, &pages)) {
+      mesa_loge("kbase: MEM_IMPORT of dma-buf fd %d failed (err=%d)", fd, errno);
       return NULL;
    }
 
-   bo->exec = false;
-   bo->anchor = anchor;
-   bo->gpu_va = (uint64_t)(uintptr_t)anchor;
    pan_kmod_bo_init(&bo->base, dev, NULL, pages * 4096, PAN_KMOD_BO_FLAG_IMPORTED,
                     p_atomic_inc_return(&kbase_dev->next_handle));
 
@@ -1246,6 +1334,7 @@ static pthread_cond_t ks_cond;
 static pthread_once_t ks_once = PTHREAD_ONCE_INIT;
 static struct ks_obj *ks_objs;
 static uint32_t ks_cap, ks_hint;
+static unsigned ks_cond_waiters;
 
 /* The runtime (vk_drm_syncobj.c) tells a timeout from an error by errno == ETIME, the way
  * libdrm's wrappers leave it: every failure here sets errno too. Without it, a fence that was
@@ -1343,7 +1432,8 @@ ks_set(const uint32_t *handles, uint32_t count, uint8_t state)
       else
          ret = -EINVAL;
    }
-   pthread_cond_broadcast(&ks_cond);
+   if (ks_cond_waiters)
+      pthread_cond_broadcast(&ks_cond);
    pthread_mutex_unlock(&ks_lock);
    return ret;
 }
@@ -1397,6 +1487,58 @@ pan_kmod_kbase_sync_attach_csf(const uint32_t *handles, unsigned count, const vo
    pthread_mutex_unlock(&ks_lock);
 }
 
+void
+pan_kmod_kbase_sync_submit_csf(const uint32_t *handles, unsigned count, const void *group,
+                               uint64_t seq)
+{
+   if (!count)
+      return;
+   pthread_once(&ks_once, ks_init);
+   pthread_mutex_lock(&ks_lock);
+   for (unsigned i = 0; i < count; i++) {
+      struct ks_obj *o = ks_get(handles[i]);
+      if (o) {
+         ks_set_state(o, KS_SUBMITTED, -1);
+         o->csf_group = group;
+         o->csf_seq = seq;
+      }
+   }
+   if (ks_cond_waiters)
+      pthread_cond_broadcast(&ks_cond);
+   pthread_mutex_unlock(&ks_lock);
+}
+
+void
+pan_kmod_kbase_sync_detach_group(const void *group)
+{
+   pthread_mutex_lock(&ks_lock);
+   for (uint32_t i = 0; i < ks_cap; i++) {
+      if (ks_objs[i].csf_group == group)
+         ks_objs[i].csf_group = NULL;
+   }
+   pthread_mutex_unlock(&ks_lock);
+}
+
+static void
+ks_ensure_fd_locked(struct ks_obj *o)
+{
+   if (o && o->state == KS_SUBMITTED && o->fd < 0 && o->csf_group && o->csf_seq)
+      o->fd = pan_kmod_kbase_csf_fence_fd(
+         (struct pan_kmod_kbase_csf_group *)o->csf_group, o->csf_seq);
+}
+
+struct kbase_csf_dev;
+static struct kbase_csf_dev *ks_group_csf_ref_locked(const void *group);
+static void kbase_csf_dev_unref(struct kbase_csf_dev *c);
+static bool kbase_csf_has_ready(struct kbase_csf_dev *c);
+static unsigned kbase_csf_pump(struct kbase_csf_dev *c, bool dbg, int kbase_poll_hint,
+                               bool from_bg_thread);
+static void kbase_csf_drain_wake(struct kbase_csf_dev *c);
+static void kbase_csf_direct_begin(struct kbase_csf_dev *c);
+static void kbase_csf_direct_wait(struct kbase_csf_dev *c, uint64_t timeout_ns,
+                                  bool low_latency);
+static void kbase_csf_direct_end(struct kbase_csf_dev *c);
+
 bool
 pan_kmod_kbase_sync_csf_wait_seq(const uint32_t *handles, unsigned count, const void *group,
                                  uint64_t *seq)
@@ -1449,7 +1591,7 @@ pan_kmod_kbase_sync_merged_fd(const uint32_t *handles, unsigned count)
       if (o && o->state == KS_SIGNALED)
          continue;
       if (o)
-         ks_lazy_fence(o);
+         ks_ensure_fd_locked(o);
       if (!o || o->state != KS_SUBMITTED || o->fd < 0) {
          if (fd >= 0)
             close(fd);
@@ -1490,14 +1632,22 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
 {
    const bool all = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
    const bool available = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
+   bool did_zero_pump = false;
+   bool did_ppoll_stall = false;
+   unsigned prev_done = 0;
+   uint64_t wait_start = 0;
+   struct kbase_csf_dev *held_dev = NULL;
+   int ret = 0;
 
    for (;;) {
       unsigned done = 0, first = UINT32_MAX;
       bool external = false;
       for (unsigned i = 0; i < n; i++) {
          struct ks_obj *o = ks_get(handles[i]);
-         if (!o)
-            return -EINVAL;
+         if (!o) {
+            ret = -EINVAL;
+            goto out;
+         }
          if (o->state == KS_SUBMITTED && o->external) {
             struct pollfd pfd = {.fd = o->fd, .events = POLLIN};
             if (o->fd < 0 || poll(&pfd, 1, 0) > 0)
@@ -1513,10 +1663,119 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
       if (all ? done == n : done > 0) {
          if (first_signaled)
             *first_signaled = first == UINT32_MAX ? 0 : first;
-         return 0;
+         ret = 0;
+         goto out;
       }
-      if (timeout_nsec != INT64_MAX && (uint64_t)timeout_nsec <= ks_now())
-         return -ETIME;
+      if (done > prev_done) {
+         prev_done = done;
+         did_ppoll_stall = false;
+      }
+
+      const uint64_t now = ks_now();
+      if (!wait_start)
+         wait_start = now;
+      if (timeout_nsec != INT64_MAX && (uint64_t)timeout_nsec <= now) {
+         if (!available && !did_zero_pump) {
+            struct kbase_csf_dev *csf_dev = NULL;
+            for (unsigned i = 0; i < n && !csf_dev; i++) {
+               struct ks_obj *o = ks_get(handles[i]);
+               if (o && o->state == KS_SUBMITTED && !o->external && o->csf_group)
+                  csf_dev = ks_group_csf_ref_locked(o->csf_group);
+            }
+            if (csf_dev) {
+               did_zero_pump = true;
+               pthread_mutex_unlock(&ks_lock);
+               kbase_csf_pump(csf_dev, false, -1, false);
+               kbase_csf_dev_unref(csf_dev);
+               pthread_mutex_lock(&ks_lock);
+               continue;
+            }
+         }
+         ret = -ETIME;
+         goto out;
+      }
+
+      if (!available && !did_ppoll_stall) {
+         int poll_fds[16];
+         unsigned nfds = 0;
+         struct kbase_csf_dev *internal_csf_dev = NULL;
+
+         for (unsigned i = 0; i < n; i++) {
+            struct ks_obj *o = ks_get(handles[i]);
+            if (!o || o->state != KS_SUBMITTED)
+               continue;
+            if (!o->external) {
+               if (o->csf_group && !internal_csf_dev)
+                  internal_csf_dev = held_dev ? held_dev : ks_group_csf_ref_locked(o->csf_group);
+               continue;
+            }
+            if (o->fd >= 0 && nfds < ARRAY_SIZE(poll_fds)) {
+               const int dfd = dup(o->fd);
+               if (dfd >= 0) {
+                  poll_fds[nfds++] = dfd;
+                  if (all)
+                     break;
+               }
+            }
+         }
+
+         if (nfds > 0 && !internal_csf_dev) {
+            struct pollfd pfds[ARRAY_SIZE(poll_fds)];
+            for (unsigned k = 0; k < nfds; k++)
+               pfds[k] = (struct pollfd){.fd = poll_fds[k], .events = POLLIN};
+
+            struct timespec ts;
+            struct timespec *tsp = NULL;
+            if (timeout_nsec != INT64_MAX) {
+               const uint64_t rem =
+                  (uint64_t)timeout_nsec > now ? (uint64_t)timeout_nsec - now : 0;
+               ts.tv_sec = rem / 1000000000ull;
+               ts.tv_nsec = rem % 1000000000ull;
+               tsp = &ts;
+            }
+
+            pthread_mutex_unlock(&ks_lock);
+            const int pr = ppoll(pfds, nfds, tsp, NULL);
+            for (unsigned k = 0; k < nfds; k++)
+               close(poll_fds[k]);
+            pthread_mutex_lock(&ks_lock);
+            if (pr > 0)
+               did_ppoll_stall = true;
+            continue;
+         }
+         for (unsigned k = 0; k < nfds; k++)
+            close(poll_fds[k]);
+         if (internal_csf_dev) {
+            if (!held_dev) {
+               held_dev = internal_csf_dev;
+               kbase_csf_direct_begin(held_dev);
+            }
+            if (!did_zero_pump) {
+               did_zero_pump = true;
+               if (kbase_csf_has_ready(held_dev)) {
+                  pthread_mutex_unlock(&ks_lock);
+                  kbase_csf_pump(held_dev, false, 0, false);
+                  pthread_mutex_lock(&ks_lock);
+                  continue;
+               }
+            }
+            /* Wait directly on {kbase_fd, wake_efd} while keeping direct_waiters held across
+             * intermediate notifications so kbase_csf_thread never wakes mid-wait. */
+            kbase_csf_drain_wake(held_dev);
+            const uint64_t rem =
+               timeout_nsec == INT64_MAX ? 20000000ull
+                                         : MIN2(20000000ull, (uint64_t)timeout_nsec > now
+                                                                ? (uint64_t)timeout_nsec - now
+                                                                : 0ull);
+            pthread_mutex_unlock(&ks_lock);
+            kbase_csf_direct_wait(held_dev, rem, (now - wait_start) < 32000000ull);
+            pthread_mutex_lock(&ks_lock);
+            continue;
+         }
+      }
+      did_ppoll_stall = false;
+
+      ks_cond_waiters++;
       if (external) {
          /* An imported sync file signals without telling anyone: look again in a millisecond. */
          const uint64_t next = MIN2((uint64_t)timeout_nsec, ks_now() + 1000000ull);
@@ -1529,7 +1788,13 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
                                      .tv_nsec = timeout_nsec % 1000000000ll};
          pthread_cond_timedwait(&ks_cond, &ks_lock, &ts);
       }
+      ks_cond_waiters--;
    }
+
+out:
+   if (held_dev)
+      kbase_csf_direct_end(held_dev);
+   return ret;
 }
 
 static int
@@ -1569,7 +1834,8 @@ ks_transfer(struct util_sync_provider *p, uint32_t dst, uint64_t dst_point, uint
       d->external = s->external;
       d->csf_group = s->csf_group;
       d->csf_seq = s->csf_seq;
-      pthread_cond_broadcast(&ks_cond);
+      if (ks_cond_waiters)
+         pthread_cond_broadcast(&ks_cond);
    }
    pthread_mutex_unlock(&ks_lock);
    return ks_ret(d && s ? 0 : -EINVAL);
@@ -1584,7 +1850,7 @@ ks_export_sync_file(struct util_sync_provider *p, uint32_t handle, int *out_fd)
    int ret = ks_wait_locked(&handle, 1, deadline, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, NULL);
    struct ks_obj *o = ret ? NULL : ks_get(handle);
    if (o && o->state == KS_SUBMITTED) {
-      ks_lazy_fence(o);
+      ks_ensure_fd_locked(o);
       if (o->fd >= 0) {
          /* The GPU is still at it: hand out the fence-trigger sync file. */
          *out_fd = dup(o->fd);
@@ -1622,7 +1888,8 @@ ks_import_sync_file(struct util_sync_provider *p, uint32_t handle, int fd)
    if (o) {
       ks_set_state(o, KS_SUBMITTED, copy);
       o->external = true;
-      pthread_cond_broadcast(&ks_cond);
+      if (ks_cond_waiters)
+         pthread_cond_broadcast(&ks_cond);
    } else {
       close(copy);
    }
@@ -2528,8 +2795,10 @@ struct kbase_ioctl_cs_tiler_heap_term {
 #define CS_OP_SYNC_ADD64    51u
 #define CS_OP_SYNC_WAIT64   53u
 
-#define KBASE_CSF_RING_SIZE (64 * 1024)
-#define KBASE_CSF_MAX_SUBS  256
+#define KBASE_CSF_RING_SIZE          (64 * 1024)
+#define KBASE_CSF_INDIRECT_THRESHOLD 512
+#define KBASE_CSF_INDIRECT_SLICE     1024
+#define KBASE_CSF_MAX_SUBS           256
 
 struct kbase_csf_ring {
    uint64_t va;
@@ -2541,10 +2810,17 @@ struct kbase_csf_ring {
    uint64_t signals;                /* SYNC_ADD64s emitted */
 };
 
+#define KBASE_CSF_INLINE_SIGNALS 4
+
 struct kbase_csf_sub {
    uint64_t seq;
    uint32_t mask;
    uint64_t target[PAN_KMOD_KBASE_CSF_MAX_QUEUES];
+   void *indirect_cpu;
+   size_t indirect_size;
+   uint32_t inline_signals[KBASE_CSF_INLINE_SIGNALS];
+   uint32_t *heap_signals;
+   unsigned nr_signals;
    pan_kmod_kbase_done_cb done;
    void *data;
 };
@@ -2567,13 +2843,18 @@ struct pan_kmod_kbase_csf_group {
 
 struct kbase_csf_dev {
    pthread_mutex_t lock;
+   pthread_mutex_t pump_lock;
    pthread_cond_t cond;
    struct list_head groups;
    pthread_t thread;
-   int wake_fd; /* eventfd, -1 if none */
-   /* KBASE_CSF_FLUSH_EVERY_CALL=1: clean+invalidate before every CALL, not once per queue. */
-   bool flush_every_call;
-   bool thread_started, stop;
+   int fd;
+   int wake_efd;
+   int wake_pending;
+   int refs;
+   unsigned direct_waiters;
+   unsigned cond_waiters;
+   bool direct_cooldown;
+   bool thread_started, stop, dead;
    /* The KCPU queue the submission fences come from (pan_kmod_kbase_csf_fence_fd). */
    bool kcpu_created;
    uint8_t kcpu_id;
@@ -2690,7 +2971,11 @@ kbase_csf_dev_init(struct kbase_kmod_dev *kdev)
    struct kbase_csf_dev *c = calloc(1, sizeof(*c));
    if (!c)
       return false;
+   c->fd = kdev->base.fd;
+   c->wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+   c->refs = 1;
    pthread_mutex_init(&c->lock, NULL);
+   pthread_mutex_init(&c->pump_lock, NULL);
    pthread_condattr_t attr;
    pthread_condattr_init(&attr);
    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
@@ -2705,6 +2990,30 @@ kbase_csf_dev_init(struct kbase_kmod_dev *kdev)
    return true;
 }
 
+static struct kbase_csf_dev *
+ks_group_csf_ref_locked(const void *group)
+{
+   const struct pan_kmod_kbase_csf_group *g = group;
+   struct kbase_csf_dev *c = g && g->kdev ? g->kdev->csfq : NULL;
+   if (!c)
+      return NULL;
+   p_atomic_inc(&c->refs);
+   return c;
+}
+
+static void
+kbase_csf_dev_unref(struct kbase_csf_dev *c)
+{
+   if (p_atomic_dec_zero(&c->refs)) {
+      if (c->wake_efd >= 0)
+         close(c->wake_efd);
+      pthread_cond_destroy(&c->cond);
+      pthread_mutex_destroy(&c->pump_lock);
+      pthread_mutex_destroy(&c->lock);
+      free(c);
+   }
+}
+
 static void
 kbase_csf_dev_finish(struct kbase_kmod_dev *kdev)
 {
@@ -2715,6 +3024,8 @@ kbase_csf_dev_finish(struct kbase_kmod_dev *kdev)
    pthread_mutex_lock(&c->lock);
    c->stop = true;
    const bool started = c->thread_started;
+   c->thread_started = false;
+   pthread_cond_broadcast(&c->cond);
    pthread_mutex_unlock(&c->lock);
    if (c->wake_fd >= 0) {
       const uint64_t one = 1;
@@ -2723,16 +3034,15 @@ kbase_csf_dev_finish(struct kbase_kmod_dev *kdev)
    }
    if (started)
       pthread_join(c->thread, NULL);
-   if (c->wake_fd >= 0)
-      close(c->wake_fd);
+   pthread_mutex_lock(&c->lock);
+   c->dead = true;
+   pthread_mutex_unlock(&c->lock);
    if (c->kcpu_created) {
       struct kbase_ioctl_kcpu_queue_delete del = {.id = c->kcpu_id};
       pan_kmod_ioctl(kdev->base.fd, KBASE_IOCTL_KCPU_QUEUE_DELETE, &del);
    }
-   pthread_cond_destroy(&c->cond);
-   pthread_mutex_destroy(&c->lock);
-   free(c);
    kdev->csfq = NULL;
+   kbase_csf_dev_unref(c);
 }
 
 /* SAME_VA memory for the rings and seqnos: the anchor mapping is the GPU VA and the free. */
@@ -2782,6 +3092,204 @@ kbase_csf_collect(struct pan_kmod_kbase_csf_group *g, struct kbase_csf_sub *out,
    return n;
 }
 
+static bool
+kbase_csf_any_busy_locked(struct kbase_csf_dev *c)
+{
+   list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
+      if (g->nr_subs)
+         return true;
+   }
+   return false;
+}
+
+static bool
+kbase_csf_has_ready(struct kbase_csf_dev *c)
+{
+   bool ready = false;
+   pthread_mutex_lock(&c->lock);
+   if (!c->dead) {
+      list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
+         if (!g->nr_subs)
+            continue;
+         if (g->faulted) {
+            ready = true;
+            break;
+         }
+         const struct kbase_csf_sub *s = &g->subs[g->first_sub];
+         bool done = true;
+         for (unsigned q = 0; q < g->nr_queues && done; q++) {
+            if (s->mask & BITFIELD_BIT(q))
+               done = g->seqno[q * 8] >= s->target[q];
+         }
+         if (done) {
+            ready = true;
+            break;
+         }
+      }
+   }
+   pthread_mutex_unlock(&c->lock);
+   return ready;
+}
+
+static unsigned
+kbase_csf_pump(struct kbase_csf_dev *c, bool dbg, int kbase_poll_hint, bool from_bg_thread)
+{
+   pthread_mutex_lock(&c->pump_lock);
+   bool do_read = kbase_poll_hint > 0;
+   if (kbase_poll_hint < 0) {
+      struct pollfd pfd = {.fd = c->fd, .events = POLLIN};
+      do_read = poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN);
+   }
+   if (do_read) {
+      uint8_t notes[KBASE_CSF_NOTIFICATION_SIZE * 8];
+      const ssize_t got = read(c->fd, notes, sizeof(notes));
+      for (ssize_t o = 0; o + KBASE_CSF_NOTIFICATION_SIZE <= got;
+           o += KBASE_CSF_NOTIFICATION_SIZE) {
+         if (notes[o] != KBASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR)
+            continue;
+         static const char *const kinds[] = {"group fault", "queue fault",
+                                             "progress timeout", "tiler heap out of memory"};
+         const uint8_t handle = notes[o + 8], kind = notes[o + 16];
+         uint64_t sideband;
+         uint32_t status;
+         memcpy(&sideband, &notes[o + 24], sizeof(sideband));
+         memcpy(&status, &notes[o + 32], sizeof(status));
+         mesa_loge("kbase: queue group %u: %s (type %u), status 0x%08x (exception 0x%02x), "
+                   "sideband 0x%016" PRIx64 ", queue %u",
+                   handle, kind < ARRAY_SIZE(kinds) ? kinds[kind] : "unknown", kind, status,
+                   status & 0xff, sideband, kind == 1 ? notes[o + 36] : 0);
+         pthread_mutex_lock(&c->lock);
+         list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
+            if (g->handle == handle)
+               g->faulted = true;
+         }
+         pthread_mutex_unlock(&c->lock);
+      }
+   }
+   /* Collected under the lock, run outside it; done_seq moves only after the callbacks, so
+    * a wait (and a group destroy) returns once the signals are in. */
+   struct kbase_csf_sub fin[64];
+   struct pan_kmod_kbase_csf_group *fin_group[64];
+   bool fin_ok[64];
+   unsigned n = 0;
+   pthread_mutex_lock(&c->lock);
+   if (!c->dead) {
+      list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
+         const unsigned k = kbase_csf_collect(g, fin + n, ARRAY_SIZE(fin) - n);
+         if (dbg && k) {
+            for (unsigned q = 0; q < g->nr_queues; q++)
+               mesa_logi("kbase csf: group %u queue %u done to seqno %" PRIu64 ", error 0x%x",
+                         g->handle, q, (uint64_t)g->seqno[q * 8],
+                         ((volatile uint32_t *)&g->seqno[q * 8])[2]);
+         }
+         for (unsigned i = 0; i < k; i++) {
+            fin_group[n + i] = g;
+            fin_ok[n + i] = !g->faulted;
+         }
+         n += k;
+      }
+   }
+   pthread_mutex_unlock(&c->lock);
+
+   for (unsigned i = 0; i < n; i++) {
+      if (fin[i].indirect_cpu)
+         munmap(fin[i].indirect_cpu, fin[i].indirect_size);
+      if (fin[i].nr_signals) {
+         uint32_t *sigs = fin[i].heap_signals ? fin[i].heap_signals : fin[i].inline_signals;
+         ks_set(sigs, fin[i].nr_signals, KS_SIGNALED);
+         free(fin[i].heap_signals);
+      }
+      if (fin[i].done)
+         fin[i].done(fin[i].data, fin_ok[i]);
+   }
+   if (n) {
+      pthread_mutex_lock(&c->lock);
+      for (unsigned i = 0; i < n; i++)
+         fin_group[i]->done_seq = MAX2(fin_group[i]->done_seq, fin[i].seq);
+      const bool need_wake_efd =
+         (c->wake_efd >= 0) &&
+         (c->direct_waiters > 1 || (from_bg_thread && c->direct_waiters > 0));
+      if (c->cond_waiters)
+         pthread_cond_broadcast(&c->cond);
+      pthread_mutex_unlock(&c->lock);
+      if (need_wake_efd) {
+         p_atomic_set(&c->wake_pending, 1);
+         const uint64_t one = 1;
+         UNUSED ssize_t wr = write(c->wake_efd, &one, sizeof(one));
+      }
+   }
+   pthread_mutex_unlock(&c->pump_lock);
+   return n;
+}
+
+static void
+kbase_csf_drain_wake(struct kbase_csf_dev *c)
+{
+   if (c->wake_efd < 0 || !p_atomic_xchg(&c->wake_pending, 0))
+      return;
+   uint64_t v;
+   while (read(c->wake_efd, &v, sizeof(v)) > 0)
+      ;
+}
+
+static void
+kbase_csf_direct_begin(struct kbase_csf_dev *c)
+{
+   pthread_mutex_lock(&c->lock);
+   c->direct_waiters++;
+   c->direct_cooldown = true;
+   pthread_mutex_unlock(&c->lock);
+}
+
+static void
+kbase_csf_direct_wait(struct kbase_csf_dev *c, uint64_t timeout_ns, bool low_latency)
+{
+   const uint64_t max_slice = low_latency ? 1500000ull : 20000000ull;
+   const uint64_t deadline = ks_now() + timeout_ns;
+   uint64_t rem = timeout_ns;
+
+   for (;;) {
+      const uint64_t slice = MIN2(rem, max_slice);
+      struct timespec ts = {.tv_sec = slice / 1000000000ull,
+                            .tv_nsec = slice % 1000000000ull};
+      struct pollfd pfds[2] = {
+         {.fd = c->fd, .events = POLLIN},
+         {.fd = c->wake_efd, .events = POLLIN},
+      };
+      const nfds_t nfds = c->wake_efd >= 0 ? 2 : 1;
+
+      const int pr = ppoll(pfds, nfds, &ts, NULL);
+      if (pr < 0)
+         return;
+
+      if (pr == 0) {
+         if (kbase_csf_has_ready(c) && kbase_csf_pump(c, false, 0, false) > 0)
+            return;
+      } else {
+         const int hint = (pfds[0].revents & POLLIN) ? 1 : 0;
+         if (kbase_csf_pump(c, false, hint, false) > 0)
+            return;
+         if (c->wake_efd >= 0 && (pfds[1].revents & POLLIN))
+            return;
+      }
+
+      const uint64_t now = ks_now();
+      if (now >= deadline)
+         return;
+      rem = deadline - now;
+   }
+}
+
+static void
+kbase_csf_direct_end(struct kbase_csf_dev *c)
+{
+   pthread_mutex_lock(&c->lock);
+   if (--c->direct_waiters == 0 && kbase_csf_any_busy_locked(c) && c->cond_waiters)
+      pthread_cond_broadcast(&c->cond);
+   pthread_mutex_unlock(&c->lock);
+   kbase_csf_dev_unref(c);
+}
+
 static void *
 kbase_csf_thread(void *arg)
 {
@@ -2793,55 +3301,40 @@ kbase_csf_thread(void *arg)
 
    for (;;) {
       pthread_mutex_lock(&c->lock);
-      bool busy = false;
-      list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link)
-         busy |= g->nr_subs != 0;
+      bool busy = kbase_csf_any_busy_locked(c);
+      while ((!busy || c->direct_waiters > 0) && !c->stop) {
+         c->cond_waiters++;
+         pthread_cond_wait(&c->cond, &c->lock);
+         c->cond_waiters--;
+         busy = kbase_csf_any_busy_locked(c);
+      }
+      if (c->direct_cooldown && !c->stop) {
+         c->direct_cooldown = false;
+         struct timespec ts;
+         clock_gettime(CLOCK_MONOTONIC, &ts);
+         ts.tv_nsec += 5000000ll;
+         if (ts.tv_nsec >= 1000000000ll) {
+            ts.tv_sec++;
+            ts.tv_nsec -= 1000000000ll;
+         }
+         c->cond_waiters++;
+         pthread_cond_timedwait(&c->cond, &c->lock, &ts);
+         c->cond_waiters--;
+         busy = kbase_csf_any_busy_locked(c);
+         while ((!busy || c->direct_waiters > 0) && !c->stop) {
+            c->cond_waiters++;
+            pthread_cond_wait(&c->cond, &c->lock);
+            c->cond_waiters--;
+            busy = kbase_csf_any_busy_locked(c);
+         }
+      }
       const bool stop = c->stop && !busy;
       pthread_mutex_unlock(&c->lock);
       if (stop)
          break;
 
-      /* The event is a wakeup, not the completion record: the seqnos are. A short timeout
-       * covers an update whose event was consumed before its submission was recorded. */
-      struct pollfd pfds[2] = {
-         {.fd = kdev->base.fd, .events = POLLIN},
-         {.fd = c->wake_fd, .events = POLLIN},
-      };
-      const nfds_t npfds = c->wake_fd >= 0 ? 2 : 1;
-      if (poll(pfds, npfds, busy ? 2 : 50) > 0 && npfds == 2 && (pfds[1].revents & POLLIN)) {
-         uint64_t drained;
-         while (read(c->wake_fd, &drained, sizeof(drained)) > 0)
-            ;
-      }
-      if (pfds[0].revents & POLLIN) {
-         uint8_t notes[KBASE_CSF_NOTIFICATION_SIZE * 8];
-         const ssize_t got = read(kdev->base.fd, notes, sizeof(notes));
-         for (ssize_t o = 0; o + KBASE_CSF_NOTIFICATION_SIZE <= got;
-              o += KBASE_CSF_NOTIFICATION_SIZE) {
-            if (notes[o] != KBASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR)
-               continue;
-            /* struct base_csf_notification: the group handle at 8, then a
-             * base_gpu_queue_group_error: error_type at 16, sideband at 24, status at 32 (the
-             * exception type in its low byte), and for a queue error the CS index at 36. */
-            static const char *const kinds[] = {"group fault", "queue fault",
-                                                "progress timeout", "tiler heap out of memory"};
-            const uint8_t handle = notes[o + 8], kind = notes[o + 16];
-            uint64_t sideband;
-            uint32_t status;
-            memcpy(&sideband, &notes[o + 24], sizeof(sideband));
-            memcpy(&status, &notes[o + 32], sizeof(status));
-            mesa_loge("kbase: queue group %u: %s (type %u), status 0x%08x (exception 0x%02x), "
-                      "sideband 0x%016" PRIx64 ", queue %u",
-                      handle, kind < ARRAY_SIZE(kinds) ? kinds[kind] : "unknown", kind, status,
-                      status & 0xff, sideband, kind == 1 ? notes[o + 36] : 0);
-            pthread_mutex_lock(&c->lock);
-            list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
-               if (g->handle == handle)
-                  g->faulted = true;
-            }
-            pthread_mutex_unlock(&c->lock);
-         }
-      }
+      struct pollfd pfd = {.fd = kdev->base.fd, .events = POLLIN};
+      const int pr = poll(&pfd, 1, busy ? 1 : 50);
 
       if (dbg && busy && ++polls % 500 == 0) {
          pthread_mutex_lock(&c->lock);
@@ -2859,40 +3352,7 @@ kbase_csf_thread(void *arg)
          pthread_mutex_unlock(&c->lock);
       }
 
-      /* Collected under the lock, run outside it; done_seq moves only after the callbacks, so
-       * a wait (and a group destroy) returns once the signals are in. */
-      struct kbase_csf_sub fin[64];
-      struct pan_kmod_kbase_csf_group *fin_group[64];
-      bool fin_ok[64];
-      unsigned n = 0;
-      pthread_mutex_lock(&c->lock);
-      list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
-         const unsigned k = kbase_csf_collect(g, fin + n, ARRAY_SIZE(fin) - n);
-         if (dbg && k) {
-            for (unsigned q = 0; q < g->nr_queues; q++)
-               mesa_logi("kbase csf: group %u queue %u done to seqno %" PRIu64 ", error 0x%x",
-                         g->handle, q, (uint64_t)g->seqno[q * 8],
-                         ((volatile uint32_t *)&g->seqno[q * 8])[2]);
-         }
-         for (unsigned i = 0; i < k; i++) {
-            fin_group[n + i] = g;
-            fin_ok[n + i] = !g->faulted;
-         }
-         n += k;
-      }
-      pthread_mutex_unlock(&c->lock);
-
-      for (unsigned i = 0; i < n; i++) {
-         if (fin[i].done)
-            fin[i].done(fin[i].data, fin_ok[i]);
-      }
-      if (n) {
-         pthread_mutex_lock(&c->lock);
-         for (unsigned i = 0; i < n; i++)
-            fin_group[i]->done_seq = MAX2(fin_group[i]->done_seq, fin[i].seq);
-         pthread_cond_broadcast(&c->cond);
-         pthread_mutex_unlock(&c->lock);
-      }
+      kbase_csf_pump(c, dbg, (pr > 0 && (pfd.revents & POLLIN)) ? 1 : 0, true);
    }
    return NULL;
 }
@@ -2936,28 +3396,16 @@ pan_kmod_kbase_csf_group_create(struct pan_kmod_dev *dev, unsigned nr_queues,
          .compute_max = max_compute,
       },
    };
-   static const unsigned long group_create_cmds[] = {
-      KBASE_IOCTL_CS_QUEUE_GROUP_CREATE,
-      KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_40,
-      KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6,
-   };
-   static unsigned group_create_cmd;
-   int gc_ret = -1;
-   for (unsigned i = p_atomic_read(&group_create_cmd); i < ARRAY_SIZE(group_create_cmds); i++) {
-      const union kbase_ioctl_cs_queue_group_create in = gc;
-      gc_ret = pan_kmod_ioctl(dev->fd, group_create_cmds[i], &gc);
-      if (!gc_ret) {
-         p_atomic_set(&group_create_cmd, i);
-         break;
+   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE, &gc)) {
+      if (gc.in.priority != PAN_KMOD_KBASE_CSF_PRIORITY_MEDIUM) {
+         gc.in.priority = PAN_KMOD_KBASE_CSF_PRIORITY_MEDIUM;
+         if (!pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE, &gc))
+            goto group_created;
       }
-      if (errno != ENOTTY)
-         break;
-      gc = in;
-   }
-   if (gc_ret) {
       mesa_loge("kbase: CS_QUEUE_GROUP_CREATE failed (err=%d)", errno);
       goto err_free_seq;
    }
+group_created:
    g->handle = gc.out.group_handle;
 
    for (unsigned q = 0; q < nr_queues; q++) {
@@ -2974,7 +3422,7 @@ pan_kmod_kbase_csf_group_create(struct pan_kmod_dev *dev, unsigned nr_queues,
       struct kbase_ioctl_cs_queue_register reg = {
          .buffer_gpu_addr = r->va,
          .buffer_size = KBASE_CSF_RING_SIZE,
-         .priority = 1,
+         .priority = 0,
       };
       union kbase_ioctl_cs_queue_bind bind = {
          .in = {.buffer_gpu_addr = r->va, .group_handle = g->handle, .csi_index = q},
@@ -3061,9 +3509,16 @@ pan_kmod_kbase_csf_group_destroy(struct pan_kmod_kbase_csf_group *g)
    clock_gettime(CLOCK_MONOTONIC, &now);
    pan_kmod_kbase_csf_wait(g, 0, (int64_t)now.tv_sec * 1000000000ll + now.tv_nsec +
                                     5000000000ll);
+   pan_kmod_kbase_sync_detach_group(g);
 
    pthread_mutex_lock(&c->lock);
    list_del(&g->link);
+   for (unsigned i = 0; i < g->nr_subs; i++) {
+      struct kbase_csf_sub *s = &g->subs[(g->first_sub + i) % KBASE_CSF_MAX_SUBS];
+      if (s->indirect_cpu)
+         munmap(s->indirect_cpu, s->indirect_size);
+      free(s->heap_signals);
+   }
    pthread_mutex_unlock(&c->lock);
 
    /* A sync object still naming the group would make its sync file from freed rings. */
@@ -3099,9 +3554,19 @@ pan_kmod_kbase_csf_tiler_heap_create(struct pan_kmod_dev *dev, uint32_t chunk_si
          .initial_chunks = initial_chunks,
          .max_chunks = max_chunks,
          .target_in_flight = target_in_flight,
+         .group_id = kbase_mem_group(),
       },
    };
-   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_TILER_HEAP_INIT, &req)) {
+   const union kbase_ioctl_cs_tiler_heap_init first = req;
+   int ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_TILER_HEAP_INIT, &req);
+   if (ret && first.in.group_id) {
+      req = first;
+      req.in.group_id = 0;
+      ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_TILER_HEAP_INIT, &req);
+      if (!ret)
+         kbase_mem_group_refused();
+   }
+   if (ret) {
       mesa_loge("kbase: CS_TILER_HEAP_INIT failed (err=%d)", errno);
       return false;
    }
@@ -3118,14 +3583,50 @@ pan_kmod_kbase_csf_tiler_heap_destroy(struct pan_kmod_dev *dev, uint64_t heap_ct
       mesa_loge("kbase: CS_TILER_HEAP_TERM failed (err=%d)", errno);
 }
 
-/* Room for `bytes` more in the ring: waits for the firmware's CS_EXTRACT to move on. */
+static inline void
+kbase_io_barrier(void)
+{
+#ifdef __aarch64__
+   /* Ensure CPU write-combining stores to the uncached GPU ring are visible
+    * before updating the doorbell / IO mapping. */
+   __asm__ volatile("dsb sy" ::: "memory");
+#else
+   __sync_synchronize();
+#endif
+}
+
+static void
+kbase_csf_emit(struct kbase_csf_ring *r, uint64_t ins)
+{
+   r->cpu[(r->insert / 8) % (KBASE_CSF_RING_SIZE / 8)] = ins;
+   r->insert += 8;
+}
+
+static void
+kbase_csf_ring_kick(struct pan_kmod_kbase_csf_group *g, struct kbase_csf_ring *r)
+{
+   if (r->insert == r->input[0])
+      return;
+   while (r->insert % 64)
+      kbase_csf_emit(r, 0);
+   kbase_io_barrier();
+   r->input[0] = r->insert;
+   kbase_io_barrier();
+   struct kbase_ioctl_cs_queue_addr k = {.buffer_gpu_addr = r->va};
+   if (pan_kmod_ioctl(g->kdev->base.fd, KBASE_IOCTL_CS_QUEUE_KICK, &k))
+      mesa_loge("kbase: CS_QUEUE_KICK failed (err=%d)", errno);
+}
+
+/* Room for `bytes` more in the ring: kicks any staged calls and waits for CS_EXTRACT. */
 static bool
 kbase_csf_ring_reserve(struct pan_kmod_kbase_csf_group *g, struct kbase_csf_ring *r,
                        unsigned bytes)
 {
-   for (unsigned spins = 0; r->insert + bytes - r->output[0] > KBASE_CSF_RING_SIZE; spins++) {
+   const unsigned need = bytes + 64;
+   for (unsigned spins = 0; r->insert + need - r->output[0] > KBASE_CSF_RING_SIZE; spins++) {
       if (g->faulted)
          return false;
+      kbase_csf_ring_kick(g, r);
       if (spins > 200000) {
          mesa_loge("kbase: a ring stayed full for 10 s (insert %" PRIu64 ", extract %" PRIu64 ")",
                    r->insert, (uint64_t)r->output[0]);
@@ -3136,17 +3637,29 @@ kbase_csf_ring_reserve(struct pan_kmod_kbase_csf_group *g, struct kbase_csf_ring
    return true;
 }
 
+/* Ring instructions that wait until queue w of the group has signaled target times, through
+ * registers A (address) and V (value). */
 static void
-kbase_csf_emit(struct kbase_csf_ring *r, uint64_t ins)
+kbase_csf_emit_seq_wait(struct kbase_csf_ring *r, const struct pan_kmod_kbase_csf_group *g,
+                        unsigned w, uint64_t target, uint64_t A, uint64_t V)
 {
-   r->cpu[(r->insert / 8) % (KBASE_CSF_RING_SIZE / 8)] = ins;
-   r->insert += 8;
+   kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + w * 64)));
+   kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (V << 48) | (target - 1)));
+   kbase_csf_emit(r, cs_ins(CS_OP_SYNC_WAIT64, (A << 40) | (V << 32) | (1u << 28)));
+}
+
+static inline uint32_t
+kbase_csf_ring_active(const struct kbase_csf_ring *r)
+{
+   return *(volatile const uint32_t *)&r->output[1];
 }
 
 uint64_t
 pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
                           const struct pan_kmod_kbase_cs_call *calls, unsigned nr_calls,
                           uint32_t signal_queue_mask, uint64_t wait_seq,
+                          const uint32_t *prior_waits,
+                          const uint32_t *signal_handles, unsigned nr_signals,
                           pan_kmod_kbase_done_cb done, void *data)
 {
    struct kbase_kmod_dev *kdev = g->kdev;
@@ -3159,116 +3672,260 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
       mask |= BITFIELD_BIT(calls[i].queue);
    mask &= BITFIELD_MASK(g->nr_queues);
 
-   pthread_mutex_lock(&c->lock);
-   while (g->nr_subs == KBASE_CSF_MAX_SUBS && !g->faulted)
-      pthread_cond_wait(&c->cond, &c->lock);
-   const bool faulted = g->faulted;
-   /* The submission to wait for, if it is still pending: every queue it signals. */
+   bool faulted = g->faulted;
    uint32_t wait_mask = 0;
    uint64_t wait_target[PAN_KMOD_KBASE_CSF_MAX_QUEUES];
-   for (unsigned i = 0; wait_seq && i < g->nr_subs; i++) {
-      const struct kbase_csf_sub *ws = &g->subs[(g->first_sub + i) % KBASE_CSF_MAX_SUBS];
-      if (ws->seq == wait_seq) {
-         wait_mask = ws->mask;
-         memcpy(wait_target, ws->target, sizeof(wait_target));
+   if (wait_seq || faulted || p_atomic_read(&g->nr_subs) >= KBASE_CSF_MAX_SUBS) {
+      pthread_mutex_lock(&c->lock);
+      while (g->nr_subs == KBASE_CSF_MAX_SUBS && !g->faulted) {
+         c->cond_waiters++;
+         pthread_cond_wait(&c->cond, &c->lock);
+         c->cond_waiters--;
       }
+      faulted = g->faulted;
+      /* The submission to wait for, if it is still pending: every queue it signals. */
+      for (unsigned i = 0; wait_seq && i < g->nr_subs; i++) {
+         const struct kbase_csf_sub *ws = &g->subs[(g->first_sub + i) % KBASE_CSF_MAX_SUBS];
+         if (ws->seq == wait_seq) {
+            wait_mask = ws->mask;
+            memcpy(wait_target, ws->target, sizeof(wait_target));
+         }
+      }
+      pthread_mutex_unlock(&c->lock);
    }
-   pthread_mutex_unlock(&c->lock);
    if (faulted || !mask)
       return 0;
+
+   /* Count calls per queue so large batches (e.g. 4096+ command buffers in one
+    * submit) move into an indirect CS buffer instead of overflowing the 64 KiB
+    * ring or stalling cross-queue waits mid-submit. */
+   unsigned q_calls[PAN_KMOD_KBASE_CSF_MAX_QUEUES] = {0};
+   for (unsigned i = 0; i < nr_calls; i++) {
+      if (!calls[i].size)
+         continue;
+      if (calls[i].queue >= g->nr_queues)
+         return 0;
+      q_calls[calls[i].queue]++;
+   }
+
+   struct {
+      uint64_t va;
+      uint64_t *cpu;
+      size_t offset_bytes;
+      size_t pos_words;
+      unsigned calls_per_slice;
+      unsigned nr_slices;
+   } q_ind[PAN_KMOD_KBASE_CSF_MAX_QUEUES] = {0};
+   size_t ind_total = 0;
+   for (unsigned q = 0; q < g->nr_queues; q++) {
+      if (q_calls[q] > KBASE_CSF_INDIRECT_THRESHOLD) {
+         if ((uint64_t)q_calls[q] * 3 * 8 > UINT32_MAX)
+            return 0;
+         q_ind[q].offset_bytes = ind_total;
+         q_ind[q].calls_per_slice =
+            q_calls[q] > KBASE_CSF_INDIRECT_THRESHOLD * KBASE_CSF_INDIRECT_SLICE
+               ? DIV_ROUND_UP(q_calls[q], KBASE_CSF_INDIRECT_THRESHOLD)
+               : KBASE_CSF_INDIRECT_SLICE;
+         q_ind[q].nr_slices = DIV_ROUND_UP(q_calls[q], q_ind[q].calls_per_slice);
+         ind_total += ALIGN_POT((size_t)q_calls[q] * 3 * 8, 64);
+      }
+   }
+
+   void *ind_cpu = NULL;
+   uint64_t ind_va = 0;
+   size_t ind_alloc_size = 0;
+   if (ind_total) {
+      ind_alloc_size = ALIGN_POT(ind_total, 4096);
+      ind_cpu = kbase_csf_alloc(kdev, ind_alloc_size,
+                                0xfull | BASE_MEM_SAME_VA | BASE_MEM_UNCACHED_GPU,
+                                &ind_va);
+      if (!ind_cpu)
+         return 0;
+      for (unsigned q = 0; q < g->nr_queues; q++) {
+         if (!q_ind[q].nr_slices)
+            continue;
+         q_ind[q].va = ind_va + q_ind[q].offset_bytes;
+         q_ind[q].cpu = (uint64_t *)((uint8_t *)ind_cpu + q_ind[q].offset_bytes);
+      }
+   }
+
+   /* Reserve the entire submission's ring space upfront on every active queue
+    * so we never partially emit a submission or kick one queue before its peers. */
+   const unsigned wait_bytes =
+      wait_mask ? util_bitcount(wait_mask) * 3 * 8 : 0;
+   u_foreach_bit(q, mask) {
+      unsigned prior_bytes = 0;
+      if (prior_waits) {
+         const uint32_t ws = prior_waits[q] & BITFIELD_MASK(g->nr_queues);
+         u_foreach_bit(w, ws) {
+            if (g->ring[w].signals)
+               prior_bytes += 3 * 8;
+         }
+      }
+      const unsigned call_bytes =
+         (q_ind[q].cpu ? q_ind[q].nr_slices : q_calls[q]) * 3 * 8;
+      const unsigned need = wait_bytes + prior_bytes + 3 * 8 + call_bytes + 16 * 8;
+      if (!kbase_csf_ring_reserve(g, &g->ring[q], need)) {
+         if (ind_cpu)
+            munmap(ind_cpu, ind_alloc_size);
+         return 0;
+      }
+   }
+
+   /* Populate indirect CS buffers before writing to the rings. */
+   if (ind_cpu) {
+      for (unsigned i = 0; i < nr_calls; i++) {
+         if (!calls[i].size)
+            continue;
+         const unsigned q = calls[i].queue;
+         if (!q_ind[q].cpu)
+            continue;
+         uint64_t *ins = q_ind[q].cpu + q_ind[q].pos_words;
+         ins[0] = cs_ins(CS_OP_MOVE48, (A << 48) | calls[i].addr);
+         ins[1] = cs_ins(CS_OP_MOVE32, (V << 48) | calls[i].size);
+         ins[2] = cs_ins(CS_OP_CALL, (A << 40) | (V << 32));
+         q_ind[q].pos_words += 3;
+      }
+   }
 
    /* Same-group semaphore waits, on the GPU: each queue of this submission first waits until
     * every queue of the waited one has signaled. */
    if (wait_mask) {
       u_foreach_bit(q, mask) {
          struct kbase_csf_ring *r = &g->ring[q];
-         if (!kbase_csf_ring_reserve(g, r, 3 * 8 * PAN_KMOD_KBASE_CSF_MAX_QUEUES))
-            return 0;
-         u_foreach_bit(w, wait_mask) {
-            kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + w * 64)));
-            kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (V << 48) | (wait_target[w] - 1)));
-            kbase_csf_emit(r, cs_ins(CS_OP_SYNC_WAIT64, (A << 40) | (V << 32) | (1u << 28)));
+         u_foreach_bit(w, wait_mask)
+            kbase_csf_emit_seq_wait(r, g, w, wait_target[w], A, V);
+      }
+   }
+
+   /* The caller's waits on earlier work of other queues of this group, also on the GPU. */
+   if (prior_waits) {
+      u_foreach_bit(q, mask) {
+         const uint32_t ws = prior_waits[q] & BITFIELD_MASK(g->nr_queues);
+         if (!ws)
+            continue;
+         struct kbase_csf_ring *r = &g->ring[q];
+         u_foreach_bit(w, ws) {
+            if (g->ring[w].signals)
+               kbase_csf_emit_seq_wait(r, g, w, g->ring[w].signals, A, V);
          }
       }
    }
 
    /* The rings are only written from here, one submission at a time per group: the caller
-    * (a vk_queue) serialises submissions. Every CPU write happened before this submit, so one
-    * clean+invalidate (and its WAIT) per queue, ahead of that queue's first CALL, covers all of
-    * them; what one CALL needs from an earlier one is the command stream's own barrier. */
-   uint32_t flushed_queues = 0;
+    * (a vk_queue) serialises submissions. Flush caches once per active queue before its
+    * first CALL rather than before every CALL. */
+   u_foreach_bit(q, mask) {
+      if (!q_calls[q])
+         continue;
+      struct kbase_csf_ring *r = &g->ring[q];
+      kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, V << 48));
+      kbase_csf_emit(r, cs_ins(CS_OP_FLUSH_CACHE2,
+                               (V << 40) | (2u << 8) | (3u << 4) | 3u)); /* clean+inv, slot 0 */
+      kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 1ull << 16));
+   }
+
    for (unsigned i = 0; i < nr_calls; i++) {
       if (!calls[i].size)
          continue;
-      struct kbase_csf_ring *r = &g->ring[calls[i].queue];
-      const bool flush =
-         c->flush_every_call || !(flushed_queues & BITFIELD_BIT(calls[i].queue));
-      if (!kbase_csf_ring_reserve(g, r, (flush ? 6 : 3) * 8))
-         return 0;
-      if (flush) {
-         flushed_queues |= BITFIELD_BIT(calls[i].queue);
-         kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, V << 48));
-         kbase_csf_emit(r, cs_ins(CS_OP_FLUSH_CACHE2,
-                                  (V << 40) | (2u << 8) | (3u << 4) | 3u)); /* clean+inv, slot 0 */
-      }
+      const unsigned q = calls[i].queue;
+      if (q_ind[q].cpu)
+         continue;
+      struct kbase_csf_ring *r = &g->ring[q];
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | calls[i].addr));
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, (V << 48) | calls[i].size));
-      if (flush)
-         kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 1ull << 16));
       kbase_csf_emit(r, cs_ins(CS_OP_CALL, (A << 40) | (V << 32)));
    }
 
-   struct kbase_csf_sub sub = {.mask = mask, .done = done, .data = data};
+   if (ind_cpu) {
+      for (unsigned q = 0; q < g->nr_queues; q++) {
+         if (!q_ind[q].cpu)
+            continue;
+         struct kbase_csf_ring *r = &g->ring[q];
+         unsigned rem = q_calls[q];
+         uint64_t slice_va = q_ind[q].va;
+         while (rem) {
+            const unsigned chunk = MIN2(rem, q_ind[q].calls_per_slice);
+            const uint32_t chunk_bytes = chunk * 3 * 8;
+            kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | slice_va));
+            kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, (V << 48) | chunk_bytes));
+            kbase_csf_emit(r, cs_ins(CS_OP_CALL, (A << 40) | (V << 32)));
+            slice_va += chunk_bytes;
+            rem -= chunk;
+         }
+      }
+   }
+
+   struct kbase_csf_sub sub = {
+      .mask = mask,
+      .indirect_cpu = ind_cpu,
+      .indirect_size = ind_alloc_size,
+      .nr_signals = nr_signals,
+      .done = done,
+      .data = data,
+   };
+   if (nr_signals) {
+      if (nr_signals <= KBASE_CSF_INLINE_SIGNALS) {
+         memcpy(sub.inline_signals, signal_handles, nr_signals * sizeof(uint32_t));
+      } else {
+         sub.heap_signals = malloc(nr_signals * sizeof(uint32_t));
+         if (!sub.heap_signals) {
+            if (ind_cpu)
+               munmap(ind_cpu, ind_alloc_size);
+            return 0;
+         }
+         memcpy(sub.heap_signals, signal_handles, nr_signals * sizeof(uint32_t));
+      }
+   }
    u_foreach_bit(q, mask) {
       struct kbase_csf_ring *r = &g->ring[q];
-      /* After a fault the firmware skips everything up to the next ERROR_BARRIER, so a signal
-       * before it never lands and the submission would never complete (measured: CS_EXTRACT at
-       * CS_INSERT, the seqno one short). The barrier goes before the signal. */
-      if (!kbase_csf_ring_reserve(g, r, 16 * 8))
-         return 0;
-      kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, V << 48));
-      kbase_csf_emit(r, cs_ins(CS_OP_FLUSH_CACHE2,
-                               (V << 40) | (0xffffull << 16) | (1u << 4) | 1u)); /* clean */
+      /* finish_cs already cleaned L2/LSC on non-idle subqueues; wait for all scoreboards,
+       * place ERROR_BARRIER before SYNC_ADD64 so faults never skip the completion signal,
+       * and pad to 64 bytes so the CSF prefetcher sees the whole submission. */
       kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 0xffffull << 16));
-      kbase_csf_emit(r, cs_ins(CS_OP_ERROR_BARRIER, 0));
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + q * 64)));
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (V << 48) | 1));
       kbase_csf_emit(r, cs_ins(CS_OP_SYNC_ADD64, (A << 40) | (V << 32) | 1u)); /* propagate */
-      kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 0));
-      /* Up to the next cache line with NOPs, as panthor pads its jobs: the command frontend's
-       * prefetcher reads whole 64-byte lines, and the part of a line written after it read the
-       * line is never seen. Measured on the Mali-G720: a submission whose first instructions
-       * shared a line with the previous one's end ran without its CALLs (the subqueue sync
-       * objects skipped the frame), and the next one then waited forever for it. */
+      kbase_csf_emit(r, cs_ins(CS_OP_ERROR_BARRIER, 0));
       while (r->insert % 64)
          kbase_csf_emit(r, 0);
       sub.target[q] = ++r->signals;
    }
 
+   const uint64_t seq = g->next_seq;
+   if (nr_signals)
+      pan_kmod_kbase_sync_submit_csf(signal_handles, nr_signals, g, seq);
+
    pthread_mutex_lock(&c->lock);
-   bool was_idle = true;
-   list_for_each_entry(struct pan_kmod_kbase_csf_group, o, &c->groups, link)
-      was_idle &= !o->nr_subs;
+   if (g->faulted) {
+      pthread_mutex_unlock(&c->lock);
+      if (ind_cpu)
+         munmap(ind_cpu, ind_alloc_size);
+      free(sub.heap_signals);
+      return 0;
+   }
    sub.seq = g->next_seq++;
    g->subs[(g->first_sub + g->nr_subs) % KBASE_CSF_MAX_SUBS] = sub;
-   g->nr_subs++;
+   const unsigned nr_subs = ++g->nr_subs;
+   if (c->cond_waiters && c->direct_waiters == 0 && (nr_subs >= 4 || ind_cpu != NULL))
+      pthread_cond_signal(&c->cond);
    pthread_mutex_unlock(&c->lock);
 
-   /* An idle completion thread sleeps up to 50 ms: wake it to poll at the busy rate. */
-   if (was_idle && c->wake_fd >= 0) {
-      const uint64_t one = 1;
-      ASSERTED ssize_t wr = write(c->wake_fd, &one, sizeof(one));
-      (void)wr;
-   }
-
-   __sync_synchronize();
+   kbase_io_barrier();
    u_foreach_bit(q, mask) {
       struct kbase_csf_ring *r = &g->ring[q];
       r->input[0] = r->insert;
    }
-   __sync_synchronize();
+   kbase_io_barrier();
    u_foreach_bit(q, mask) {
-      struct kbase_ioctl_cs_queue_addr k = {.buffer_gpu_addr = g->ring[q].va};
+      struct kbase_csf_ring *r = &g->ring[q];
+      if (kbase_csf_ring_active(r)) {
+         *(volatile uint32_t *)r->io = 1;
+         kbase_io_barrier();
+         if (kbase_csf_ring_active(r))
+            continue;
+      }
+      struct kbase_ioctl_cs_queue_addr k = {.buffer_gpu_addr = r->va};
       if (pan_kmod_ioctl(kdev->base.fd, KBASE_IOCTL_CS_QUEUE_KICK, &k))
          mesa_loge("kbase: CS_QUEUE_KICK of queue %u failed (err=%d)", q, errno);
    }
@@ -3280,28 +3937,44 @@ pan_kmod_kbase_csf_wait(struct pan_kmod_kbase_csf_group *g, uint64_t seq, int64_
 {
    struct kbase_csf_dev *c = g->kdev->csfq;
    bool done = false;
+   bool did_zero_pump = false;
+   const uint64_t wait_start = ks_now();
 
-   pthread_mutex_lock(&c->lock);
-   if (!seq)
-      seq = g->next_seq - 1;
+   p_atomic_inc(&c->refs);
+   kbase_csf_direct_begin(c);
+
    for (;;) {
+      pthread_mutex_lock(&c->lock);
+      if (!seq)
+         seq = g->next_seq - 1;
       if (g->done_seq >= seq) {
          done = true;
+         pthread_mutex_unlock(&c->lock);
          break;
       }
-      if (abs_timeout_ns == INT64_MAX) {
-         pthread_cond_wait(&c->cond, &c->lock);
-         continue;
+      pthread_mutex_unlock(&c->lock);
+
+      if (!did_zero_pump) {
+         did_zero_pump = true;
+         if (kbase_csf_has_ready(c)) {
+            kbase_csf_pump(c, false, 0, false);
+            continue;
+         }
       }
-      struct timespec now;
-      clock_gettime(CLOCK_MONOTONIC, &now);
-      if ((int64_t)now.tv_sec * 1000000000ll + now.tv_nsec >= abs_timeout_ns)
-         break;
-      const struct timespec until = {.tv_sec = abs_timeout_ns / 1000000000ll,
-                                     .tv_nsec = abs_timeout_ns % 1000000000ll};
-      pthread_cond_timedwait(&c->cond, &c->lock, &until);
+
+      const uint64_t now = ks_now();
+      uint64_t rem = 20000000ull;
+      if (abs_timeout_ns != INT64_MAX) {
+         if ((int64_t)now >= abs_timeout_ns)
+            break;
+         rem = MIN2(20000000ull, (uint64_t)abs_timeout_ns - now);
+      }
+
+      kbase_csf_drain_wake(c);
+      kbase_csf_direct_wait(c, rem, (now - wait_start) < 32000000ull);
    }
-   pthread_mutex_unlock(&c->lock);
+
+   kbase_csf_direct_end(c);
    return done;
 }
 

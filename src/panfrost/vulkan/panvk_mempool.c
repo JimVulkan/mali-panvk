@@ -11,39 +11,102 @@
 #include "kmod/pan_kmod.h"
 
 void
+panvk_bo_pool_init_shared(struct panvk_bo_pool *bo_pool, uint64_t max_size)
+{
+   panvk_bo_pool_init(bo_pool);
+   simple_mtx_init(&bo_pool->lock, mtx_plain);
+   bo_pool->shared = true;
+   bo_pool->max_size = max_size;
+}
+
+void
 panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool)
 {
+   if (bo_pool->shared)
+      simple_mtx_lock(&bo_pool->lock);
+
    list_for_each_entry_safe(struct panvk_priv_bo, bo, &bo_pool->free_bos,
                             node) {
       list_del(&bo->node);
       panvk_priv_bo_unref(bo);
    }
-   bo_pool->retained = 0;
+   bo_pool->size = 0;
+
+   if (bo_pool->shared)
+      simple_mtx_unlock(&bo_pool->lock);
 }
 
 static struct panvk_priv_bo *
-panvk_bo_pool_take(struct panvk_bo_pool *bo_pool, struct panvk_priv_bo *bo)
+panvk_bo_pool_take(struct panvk_bo_pool *bo_pool, size_t size,
+                   bool limit_oversize)
 {
-   list_del(&bo->node);
-   bo_pool->retained -= pan_kmod_bo_size(bo->bo);
-   return bo;
+   struct panvk_priv_bo *best = NULL;
+
+   if (bo_pool->shared)
+      simple_mtx_lock(&bo_pool->lock);
+
+   list_for_each_entry(struct panvk_priv_bo, bo, &bo_pool->free_bos, node) {
+      const size_t bo_size = pan_kmod_bo_size(bo->bo);
+
+      if (bo_size < size || (limit_oversize && bo_size / 4 > size) ||
+          (best && bo_size >= pan_kmod_bo_size(best->bo)))
+         continue;
+
+      best = bo;
+      if (bo_size == size)
+         break;
+   }
+
+   if (best) {
+      list_del(&best->node);
+      bo_pool->size -= pan_kmod_bo_size(best->bo);
+   }
+
+   if (bo_pool->shared)
+      simple_mtx_unlock(&bo_pool->lock);
+
+   return best;
 }
 
-/* Hands the BOs of a list back to a BO pool, up to what the pool may keep. */
 static void
 panvk_bo_pool_give(struct panvk_bo_pool *bo_pool, struct list_head *bos)
 {
+   if (!bo_pool->shared) {
+      list_for_each_entry_safe(struct panvk_priv_bo, bo, bos, node) {
+         const uint64_t bo_size = pan_kmod_bo_size(bo->bo);
+
+         list_del(&bo->node);
+         if (bo_size <= PANVK_BO_POOL_MAX_BO_SIZE &&
+             bo_pool->size + bo_size <= PANVK_BO_POOL_MAX_RETAINED) {
+            list_addtail(&bo->node, &bo_pool->free_bos);
+            bo_pool->size += bo_size;
+         } else {
+            panvk_priv_bo_unref(bo);
+         }
+      }
+      return;
+   }
+
+   struct list_head excess;
+   list_inithead(&excess);
+
+   simple_mtx_lock(&bo_pool->lock);
    list_for_each_entry_safe(struct panvk_priv_bo, bo, bos, node) {
-      const uint64_t size = pan_kmod_bo_size(bo->bo);
+      const uint64_t bo_size = pan_kmod_bo_size(bo->bo);
 
       list_del(&bo->node);
-      if (size > PANVK_BO_POOL_MAX_BO_SIZE ||
-          bo_pool->retained + size > PANVK_BO_POOL_MAX_RETAINED) {
-         panvk_priv_bo_unref(bo);
+      if (bo_pool->size + bo_size <= bo_pool->max_size) {
+         list_add(&bo->node, &bo_pool->free_bos);
+         bo_pool->size += bo_size;
       } else {
-         list_addtail(&bo->node, &bo_pool->free_bos);
-         bo_pool->retained += size;
+         list_addtail(&bo->node, &excess);
       }
+   }
+   simple_mtx_unlock(&bo_pool->lock);
+
+   list_for_each_entry_safe(struct panvk_priv_bo, bo, &excess, node) {
+      list_del(&bo->node);
+      panvk_priv_bo_unref(bo);
    }
 }
 
@@ -69,29 +132,12 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
    struct panvk_priv_bo *bo = NULL;
 
    /* If there's a free BO in our BO pool, let's pick it. */
-   if (pool->bo_pool && bo_sz == pool->base.slab_size &&
-       !list_is_empty(&pool->bo_pool->free_bos)) {
-      bo = panvk_bo_pool_take(
-         pool->bo_pool,
-         list_first_entry(&pool->bo_pool->free_bos, struct panvk_priv_bo, node));
-   } else {
-      if (pool->big_bo_pool) {
-         /* The smallest pooled BO that fits, and none more than four times what is asked: a
-          * small request that takes a huge BO sends the next big request to the kernel, and
-          * every BO of the pool ends up as big as the biggest. */
-         size_t best_sz = SIZE_MAX;
-         list_for_each_entry(struct panvk_priv_bo, pooled_bo,
-                             &pool->big_bo_pool->free_bos, node) {
-            const size_t picked_bo_sz = pan_kmod_bo_size(pooled_bo->bo);
-            if (picked_bo_sz >= bo_sz && picked_bo_sz / 4 <= bo_sz &&
-                picked_bo_sz < best_sz) {
-               bo = pooled_bo;
-               best_sz = picked_bo_sz;
-            }
-         }
-         if (bo)
-            panvk_bo_pool_take(pool->big_bo_pool, bo);
-      }
+   if (pool->bo_pool && bo_sz == pool->base.slab_size)
+      bo = panvk_bo_pool_take(pool->bo_pool, bo_sz, false);
+
+   if (bo == NULL) {
+      if (pool->big_bo_pool)
+         bo = panvk_bo_pool_take(pool->big_bo_pool, bo_sz, true);
 
       if (bo == NULL) {
          /* We don't know what the BO will be used for, so let's flag it

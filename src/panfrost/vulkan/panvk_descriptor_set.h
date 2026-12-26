@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "util/bitset.h"
+#include "util/u_atomic.h"
 #include "util/vma.h"
 
 #include "panvk_macros.h"
@@ -58,7 +59,15 @@ struct panvk_descriptor_set {
 
    /* Includes adjustment for variable-sized descriptors */
    unsigned desc_count;
+   uint32_t gen;
 };
+
+static inline void
+panvk_descriptor_set_bump_gen(struct panvk_descriptor_set *set)
+{
+   if (unlikely(p_atomic_inc_return(&set->gen) == 0))
+      p_atomic_cmpxchg(&set->gen, 0, 1);
+}
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_descriptor_set, base, VkDescriptorSet,
                                VK_OBJECT_TYPE_DESCRIPTOR_SET)

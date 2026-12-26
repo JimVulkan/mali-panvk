@@ -31,8 +31,10 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
 
 
    struct panvk_cmd_buffer *cmdbuf = ctx->cmdbuf;
+   cmdbuf->state.frag_ro_l1_clean = false;
    const enum panvk_subqueue_id subq =
       ctx->on_vt ? PANVK_SUBQUEUE_VERTEX_TILER : PANVK_SUBQUEUE_COMPUTE;
+   panvk_cmd_flush_ro_inval(cmdbuf, BITFIELD_BIT(subq));
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(dev->vk.physical);
@@ -171,8 +173,13 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
                         task_increment, task_axis, PANVK_PRECOMP_RES_SEL);
 
    if (ctx->on_vt) {
-      /* Whatever follows on this queue consumes the result. */
+      /* Whatever follows on this queue consumes the result; on v11+ wait only
+       * on this kernel's scoreboard so prior IDVS draws keep running. */
+#if PAN_ARCH >= 11
+      cs_wait_indirect(b);
+#else
       cs_wait_slots(b, dev->csf.sb.all_iters_mask);
+#endif
       return;
    }
 

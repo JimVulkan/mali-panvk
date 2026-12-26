@@ -587,7 +587,7 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
    bool shader_modifies_coverage = false;
 
    if (fs) {
-      rt_written = color_attachment_written_mask(fs, &dyns->cal);
+      rt_written = color_attachment_written_mask(fs, &dyns->cal, &dyns->cb);
       rt_read = color_attachment_read_mask(fs, &dyns->ial, rt_mask);
       shader_modifies_coverage = fs->info.fs.writes_coverage ||
                                  fs->info.fs.can_discard || alpha_to_coverage;

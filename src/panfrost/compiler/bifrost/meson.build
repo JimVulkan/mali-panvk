@@ -129,6 +129,13 @@ bifrost_nir_algebraic_c = custom_target(
   depend_files : nir_algebraic_depends,
 )
 
+pan_float64_spv_h = custom_target(
+  'pan_float64_spv.h',
+  input : ['gen_float64_spv.py', float64_glsl_file],
+  output : 'pan_float64_spv.h',
+  command : [prog_python, '@INPUT0@', prog_glslang, '@INPUT1@', '@OUTPUT@'],
+)
+
 libpanfrost_disasm = []
 if with_panfrost_disassemble
   bifrost_gen_disasm_c = custom_target(
@@ -155,9 +162,9 @@ endif
 
 libpanfrost_bifrost = static_library(
   'panfrost_bifrost',
-  [libpanfrost_bifrost_files, bi_opcodes_c, bi_swizzles_c, bi_printer_c, bi_packer_c, bifrost_nir_algebraic_c, valhall_c ],
+  [libpanfrost_bifrost_files, bi_opcodes_c, bi_swizzles_c, bi_printer_c, bi_packer_c, bifrost_nir_algebraic_c, valhall_c, pan_float64_spv_h],
   include_directories : [inc_include, inc_src, inc_valhall],
-  dependencies: [idep_nir, idep_bi_opcodes_h, idep_bi_builder_h, idep_valhall_enums_h, libpanfrost_model_dep],
+  dependencies: [idep_nir, idep_vtn, idep_bi_opcodes_h, idep_bi_builder_h, idep_valhall_enums_h, libpanfrost_model_dep],
   link_with: libpanfrost_disasm,
   c_args : [libpanfrost_compiler_c_args],
   gnu_symbol_visibility : 'hidden',

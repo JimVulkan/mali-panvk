@@ -210,8 +210,14 @@ algebraic_late += [
 # nir_opt_algebraic, but since Panfrost is using lower_fpow we are
 # enforcing them here.
 algebraic_late += [
+    (('~fpow', a, 3.0), ('fmul', ('fmul', a, a), a)),
+    (('~fpow', a, 4.0), ('fmul', ('fmul', a, a), ('fmul', a, a))),
     (('~fpow', a, 5.0), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), a)),
     (('~fpow', a, 6.0), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', a, a))),
+    (('~fpow', a, 7.0), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', ('fmul', a, a), a))),
+    (('~fpow', a, 9.0), ('fmul', ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', ('fmul', a, a), ('fmul', a, a))), a)),
+    (('~fpow', a, 10.0), ('fmul', ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', ('fmul', a, a), ('fmul', a, a))), ('fmul', a, a))),
+    (('~fpow', a, 12.0), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', ('fmul', a, a), ('fmul', a, a))))),
 ]
 
 # Returns fmul chain tuple for k-th power of 2.

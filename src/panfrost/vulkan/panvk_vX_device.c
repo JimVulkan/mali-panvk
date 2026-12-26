@@ -118,6 +118,13 @@ panvk_device_init_mempools(struct panvk_device *dev)
    if (pan_kmod_kbase_is_csf(dev->kmod.dev))
       sync_pool_props.create_flags = PAN_KMOD_BO_FLAG_KBASE_SYNC;
    panvk_pool_init(&dev->mempools.sync, dev, NULL, NULL, &sync_pool_props);
+
+#if PAN_ARCH >= 10
+   panvk_bo_pool_init_shared(&dev->mempools.cmd.cs, 16 << 20);
+   panvk_bo_pool_init_shared(&dev->mempools.cmd.desc, 32 << 20);
+   panvk_bo_pool_init_shared(&dev->mempools.cmd.tls, 4 << 20);
+   panvk_bo_pool_init_shared(&dev->mempools.cmd.tls_big, 64 << 20);
+#endif
 }
 
 static void
@@ -127,6 +134,19 @@ panvk_device_cleanup_mempools(struct panvk_device *dev)
    panvk_pool_cleanup(&dev->mempools.rw_nc);
    panvk_pool_cleanup(&dev->mempools.sync);
    panvk_pool_cleanup(&dev->mempools.exec);
+
+#if PAN_ARCH >= 10
+   struct panvk_bo_pool *cmd_bo_pools[] = {
+      &dev->mempools.cmd.cs,
+      &dev->mempools.cmd.desc,
+      &dev->mempools.cmd.tls,
+      &dev->mempools.cmd.tls_big,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cmd_bo_pools); i++) {
+      panvk_bo_pool_cleanup(cmd_bo_pools[i]);
+      simple_mtx_destroy(&cmd_bo_pools[i]->lock);
+   }
+#endif
 }
 
 /* On JM, this is called during device initialization. On CSF, panthor doesn't
@@ -643,7 +663,12 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
    device->vk.shader_ops = &panvk_per_arch(device_shader_ops);
    device->vk.check_status = panvk_device_check_status;
    device->vk.get_timestamp = panvk_device_get_timestamp;
-   device->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
+   /* drm syncobj payload copies do not exist on kbase: leave NULL so the runtime
+    * (vk_android.c, wsi) falls back to a plain QueueSubmit2. */
+   device->vk.copy_sync_payloads =
+      pan_kmod_dev_is_kbase(physical_device->kmod.dev)
+         ? NULL
+         : vk_drm_syncobj_copy_payloads;
 
    device->kmod.allocator = (struct pan_kmod_allocator){
       .zalloc = panvk_kmod_zalloc,
@@ -784,6 +809,7 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
 
 #if PAN_ARCH >= 10
    simple_mtx_init(&device->poly_heap.init_lock, mtx_plain);
+   simple_mtx_init(&device->thread_stacks.lock, mtx_plain);
 #else
    result = panvk_per_arch(device_init_poly_heap)(device);
    if (result != VK_SUCCESS)
@@ -896,6 +922,8 @@ err_free_priv_bos:
    panvk_priv_bo_unref(device->poly_heap.buffer);
 #if PAN_ARCH >= 10
    simple_mtx_destroy(&device->poly_heap.init_lock);
+   panvk_priv_bo_unref(device->thread_stacks.bo);
+   simple_mtx_destroy(&device->thread_stacks.lock);
 #endif
    panvk_priv_bo_unref(device->tess_heap);
    panvk_priv_bo_unref(device->tiler_heap[0]);
@@ -942,6 +970,8 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
       if (device->polygon_gs.shader[i])
          vk_shader_destroy(&device->vk, device->polygon_gs.shader[i], NULL);
    }
+   if (device->depth_bounds_fs)
+      vk_shader_destroy(&device->vk, device->depth_bounds_fs, NULL);
    panvk_per_arch(destroy_xfb_passthrough_gs)(device);
    simple_mtx_destroy(&device->polygon_gs.lock);
 
@@ -966,6 +996,8 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
    panvk_priv_bo_unref(device->poly_heap.buffer);
 #if PAN_ARCH >= 10
    simple_mtx_destroy(&device->poly_heap.init_lock);
+   panvk_priv_bo_unref(device->thread_stacks.bo);
+   simple_mtx_destroy(&device->thread_stacks.lock);
 #endif
    panvk_priv_bo_unref(device->tess_heap);
    panvk_priv_bo_unref(device->tiler_heap[0]);
@@ -999,4 +1031,37 @@ panvk_per_arch(GetRenderingAreaGranularityKHR)(
    VkExtent2D *pGranularity)
 {
    *pGranularity = (VkExtent2D){32, 32};
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_per_arch(GetDeviceFaultInfoEXT)(VkDevice _device,
+                                      VkDeviceFaultCountsEXT *pFaultCounts,
+                                      VkDeviceFaultInfoEXT *pFaultInfo)
+{
+   VK_FROM_HANDLE(panvk_device, device, _device);
+
+   pFaultCounts->addressInfoCount = 0;
+   pFaultCounts->vendorInfoCount = 0;
+   pFaultCounts->vendorBinarySize = 0;
+
+   if (pFaultInfo) {
+      const char *desc = "No device fault recorded";
+#if PAN_ARCH >= 10
+      if (pan_kmod_kbase_is_csf(device->kmod.dev)) {
+         vk_foreach_queue(vk_q, &device->vk) {
+            struct panvk_gpu_queue *q =
+               container_of(vk_q, struct panvk_gpu_queue, vk);
+            if (q->kbase_group &&
+                pan_kmod_kbase_csf_group_faulted(q->kbase_group)) {
+               desc = "Mali CSF group faulted (kbase)";
+               break;
+            }
+         }
+      }
+#endif
+      snprintf(pFaultInfo->description, sizeof(pFaultInfo->description), "%s",
+               desc);
+   }
+
+   return VK_SUCCESS;
 }

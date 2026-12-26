@@ -40,6 +40,9 @@ struct panvk_cmd_compute_state {
 #define compute_state_clear_all_dirty(__cmdbuf)                                \
    BITSET_ZERO((__cmdbuf)->state.compute.dirty)
 
+#define compute_state_set_all_dirty(__cmdbuf)                                  \
+   BITSET_ONES((__cmdbuf)->state.compute.dirty)
+
 #define clear_dirty_after_dispatch(__cmdbuf)                                   \
    do {                                                                        \
       compute_state_clear_all_dirty(__cmdbuf);                                 \
@@ -59,6 +62,7 @@ struct panvk_cmd_compute_state {
 
 #if PAN_ARCH >= 10
 enum panvk_csf_barrier {
+   PANVK_CSF_BARRIER_NONE,
    PANVK_CSF_BARRIER_SYNC,
    PANVK_CSF_BARRIER_WAIT,
 };

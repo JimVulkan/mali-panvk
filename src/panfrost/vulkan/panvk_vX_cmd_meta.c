@@ -86,13 +86,23 @@ meta_compute_start(struct panvk_cmd_buffer *cmdbuf,
       cmdbuf->state.compute.desc_state.push_sets[0];
 
    save_ctx->set0 = set0;
-   if (push_set0 && push_set0 == set0) {
+   save_ctx->push_set0.desc_storage = NULL;
+   if (push_set0 && push_set0 == set0 && push_set0->desc_count) {
       save_ctx->push_set0.desc_count = push_set0->desc_count;
       save_ctx->push_set0.descs_dev_addr = push_set0->descs.dev;
       save_ctx->push_set0.dirty =
          BITSET_TEST(cmdbuf->state.compute.desc_state.dirty_push_sets, 0);
-      memcpy(save_ctx->push_set0.desc_storage, push_set0->descs.host,
-             push_set0->desc_count * PANVK_DESCRIPTOR_SIZE);
+      struct panvk_opaque_desc *dst =
+         push_set0->desc_count <= ARRAY_SIZE(save_ctx->push_set0.inline_storage)
+            ? save_ctx->push_set0.inline_storage
+            : (save_ctx->push_set0.desc_storage =
+                  malloc(push_set0->desc_count * PANVK_DESCRIPTOR_SIZE));
+      if (dst) {
+         memcpy(dst, push_set0->descs.host,
+                push_set0->desc_count * PANVK_DESCRIPTOR_SIZE);
+      } else {
+         save_ctx->push_set0.desc_count = 0;
+      }
    }
 
    save_ctx->push_constants = cmdbuf->state.push_constants;
@@ -103,6 +113,7 @@ meta_compute_start(struct panvk_cmd_buffer *cmdbuf,
    save_ctx->cond_render_inherited = cmdbuf->state.cond_render.inherited;
    cmdbuf->state.cond_render.enabled = false;
    cmdbuf->state.cond_render.inherited = false;
+   cmdbuf->state.frag_ro_l1_clean = false;
 #endif
 
 #if PAN_ARCH >= 10
@@ -127,7 +138,10 @@ meta_compute_end(struct panvk_cmd_buffer *cmdbuf,
 
    cmdbuf->state.compute.desc_state.sets[0] = save_ctx->set0;
    if (save_ctx->push_set0.desc_count) {
-      memcpy(push_set0->descs.host, save_ctx->push_set0.desc_storage,
+      const struct panvk_opaque_desc *src = save_ctx->push_set0.desc_storage
+         ? save_ctx->push_set0.desc_storage
+         : save_ctx->push_set0.inline_storage;
+      memcpy(push_set0->descs.host, src,
              save_ctx->push_set0.desc_count * PANVK_DESCRIPTOR_SIZE);
       push_set0->descs.dev = save_ctx->push_set0.descs_dev_addr;
       push_set0->desc_count = save_ctx->push_set0.desc_count;
@@ -137,6 +151,7 @@ meta_compute_end(struct panvk_cmd_buffer *cmdbuf,
       else
          BITSET_CLEAR(cmdbuf->state.compute.desc_state.dirty_push_sets, 0);
    }
+   free(save_ctx->push_set0.desc_storage);
 
    cmdbuf->state.push_constants = save_ctx->push_constants;
    compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
@@ -161,13 +176,23 @@ meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
       cmdbuf->state.gfx.desc_state.push_sets[0];
 
    save_ctx->set0 = set0;
-   if (push_set0 && push_set0 == set0) {
+   save_ctx->push_set0.desc_storage = NULL;
+   if (push_set0 && push_set0 == set0 && push_set0->desc_count) {
       save_ctx->push_set0.desc_count = push_set0->desc_count;
       save_ctx->push_set0.descs_dev_addr = push_set0->descs.dev;
       save_ctx->push_set0.dirty =
          BITSET_TEST(cmdbuf->state.gfx.desc_state.dirty_push_sets, 0);
-      memcpy(save_ctx->push_set0.desc_storage, push_set0->descs.host,
-             push_set0->desc_count * PANVK_DESCRIPTOR_SIZE);
+      struct panvk_opaque_desc *dst =
+         push_set0->desc_count <= ARRAY_SIZE(save_ctx->push_set0.inline_storage)
+            ? save_ctx->push_set0.inline_storage
+            : (save_ctx->push_set0.desc_storage =
+                  malloc(push_set0->desc_count * PANVK_DESCRIPTOR_SIZE));
+      if (dst) {
+         memcpy(dst, push_set0->descs.host,
+                push_set0->desc_count * PANVK_DESCRIPTOR_SIZE);
+      } else {
+         save_ctx->push_set0.desc_count = 0;
+      }
    }
 
    save_ctx->push_constants = cmdbuf->state.push_constants;
@@ -193,6 +218,7 @@ meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
    save_ctx->cond_render_inherited = cmdbuf->state.cond_render.inherited;
    cmdbuf->state.cond_render.enabled = false;
    cmdbuf->state.cond_render.inherited = false;
+   cmdbuf->state.frag_ro_l1_clean = false;
 #endif
 
 #if PAN_ARCH >= 10
@@ -222,7 +248,10 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
 
    cmdbuf->state.gfx.desc_state.sets[0] = save_ctx->set0;
    if (save_ctx->push_set0.desc_count) {
-      memcpy(push_set0->descs.host, save_ctx->push_set0.desc_storage,
+      const struct panvk_opaque_desc *src = save_ctx->push_set0.desc_storage
+         ? save_ctx->push_set0.desc_storage
+         : save_ctx->push_set0.inline_storage;
+      memcpy(push_set0->descs.host, src,
              save_ctx->push_set0.desc_count * PANVK_DESCRIPTOR_SIZE);
       push_set0->descs.dev = save_ctx->push_set0.descs_dev_addr;
       push_set0->desc_count = save_ctx->push_set0.desc_count;
@@ -232,6 +261,7 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
       else
          BITSET_CLEAR(cmdbuf->state.gfx.desc_state.dirty_push_sets, 0);
    }
+   free(save_ctx->push_set0.desc_storage);
 
    cmdbuf->state.push_constants = save_ctx->push_constants;
    gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
@@ -280,6 +310,7 @@ panvk_per_arch(CmdBlitImage2)(VkCommandBuffer commandBuffer,
                               const VkBlitImageInfo2 *pBlitImageInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
 
@@ -293,6 +324,7 @@ panvk_per_arch(CmdResolveImage2)(VkCommandBuffer commandBuffer,
                                  const VkResolveImageInfo2 *pResolveImageInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
 
@@ -309,6 +341,7 @@ panvk_per_arch(CmdClearAttachments)(VkCommandBuffer commandBuffer,
                                     const VkClearRect *pRects)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
    struct vk_meta_rendering_info render = {
@@ -391,6 +424,7 @@ panvk_per_arch(CmdCopyMemoryKHR)(VkCommandBuffer commandBuffer,
                                  const VkCopyDeviceMemoryInfoKHR* pCopyMemoryInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_compute_save_ctx save = {0};
 
@@ -490,6 +524,26 @@ bc_emu_barrier(struct panvk_cmd_buffer *cmdbuf)
       .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
       .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
       .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &barrier,
+   };
+   panvk_per_arch(CmdPipelineBarrier2)(panvk_cmd_buffer_to_handle(cmdbuf), &dep);
+}
+
+static void
+bc_emu_post_barrier(struct panvk_cmd_buffer *cmdbuf)
+{
+   const VkMemoryBarrier2 barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                       VK_ACCESS_2_TRANSFER_READ_BIT,
    };
    const VkDependencyInfo dep = {
       .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -629,7 +683,7 @@ bc_emu_transcode(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
       vk_command_buffer_set_error(&cmdbuf->vk, result);
 
    /* The new plane 1 before anything samples it. */
-   bc_emu_barrier(cmdbuf);
+   bc_emu_post_barrier(cmdbuf);
 }
 
 /* Every mip level, layer and slice of a linear image, from what its plane 0 holds now. */
@@ -733,6 +787,7 @@ panvk_per_arch(CmdCopyMemoryToImageKHR)(
    const VkCopyDeviceMemoryImageInfoKHR* pCopyMemoryInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    VK_FROM_HANDLE(panvk_image, img, pCopyMemoryInfo->image);
 
@@ -790,6 +845,7 @@ panvk_per_arch(CmdCopyImageToMemoryKHR)(
    const VkCopyDeviceMemoryImageInfoKHR* pCopyMemoryInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    VK_FROM_HANDLE(panvk_image, img, pCopyMemoryInfo->image);
    struct vk_meta_copy_image_properties img_props =
@@ -859,6 +915,7 @@ panvk_per_arch(CmdUpdateBuffer)(VkCommandBuffer commandBuffer,
                                 VkDeviceSize dataSize, const void *pData)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_compute_save_ctx save = {0};
 
@@ -946,6 +1003,7 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
                               const VkCopyImageInfo2 *pCopyImageInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   panvk_per_arch(flush_tess_coalesce)(cmdbuf);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    VK_FROM_HANDLE(panvk_image, src_img, pCopyImageInfo->srcImage);
    VK_FROM_HANDLE(panvk_image, dst_img, pCopyImageInfo->dstImage);

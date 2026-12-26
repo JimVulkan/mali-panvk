@@ -7,6 +7,9 @@
 
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/spirv/nir_spirv.h"
+#include "util/simple_mtx.h"
+#include "pan_float64_spv.h"
 #include "panfrost/compiler/pan_compiler.h"
 #include "panfrost/compiler/pan_nir.h"
 #include "util/perf/cpu_trace.h"
@@ -18,6 +21,149 @@
 #include "bifrost_nir.h"
 #include "compiler.h"
 #include "../kraid/kraid.h"
+
+
+static bool
+bi_is_fp64_alu(const nir_instr *instr, UNUSED const void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   const nir_op_info *info = &nir_op_infos[alu->op];
+
+   if (alu->def.bit_size == 64 &&
+       nir_alu_type_get_base_type(info->output_type) == nir_type_float)
+      return true;
+
+   for (unsigned i = 0; i < info->num_inputs; i++) {
+      if (nir_src_bit_size(alu->src[i].src) == 64 &&
+          nir_alu_type_get_base_type(info->input_types[i]) == nir_type_float)
+         return true;
+   }
+   return false;
+}
+
+static bool
+bi_has_fp64_alu(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (bi_is_fp64_alu(instr, NULL))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static unsigned
+bi_fp64_split_conv_cb(const nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return 0;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   if (info->num_inputs != 1)
+      return 0;
+
+   unsigned dst_bits = alu->def.bit_size;
+   unsigned src_bits = nir_src_bit_size(alu->src[0].src);
+   nir_alu_type dst_type = nir_alu_type_get_base_type(info->output_type);
+   nir_alu_type src_type = nir_alu_type_get_base_type(info->input_types[0]);
+
+   if (src_bits == 64 && src_type == nir_type_float &&
+       dst_bits < 32 && dst_type != nir_type_bool)
+      return 32;
+   if (dst_bits == 64 && dst_type == nir_type_float &&
+       src_bits < 32 && src_type != nir_type_bool)
+      return 32;
+   return 0;
+}
+
+static void
+bi_softfp64_vtn_debug(void *private_data, enum nir_spirv_debug_level level,
+                      size_t spirv_offset, const char *message)
+{
+   if (level >= NIR_SPIRV_DEBUG_LEVEL_ERROR)
+      fprintf(stderr, "panfrost softfp64 spirv[%d] @%zu: %s\n", level, spirv_offset, message);
+}
+
+static const nir_shader *
+bi_get_softfp64_nir(const nir_shader_compiler_options *options)
+{
+   static simple_mtx_t mtx = SIMPLE_MTX_INITIALIZER;
+   static nir_shader *softfp64 = NULL;
+
+   simple_mtx_lock(&mtx);
+   if (!softfp64) {
+      static const struct spirv_to_nir_options spv_opts = {
+         .environment = NIR_SPIRV_VULKAN,
+         .create_library = true,
+         .debug = {
+            .func = bi_softfp64_vtn_debug,
+         },
+      };
+      nir_shader *s = spirv_to_nir(pan_float64_spv, ARRAY_SIZE(pan_float64_spv),
+                                   NULL, MESA_SHADER_VERTEX, "main",
+                                   &spv_opts, options);
+      if (s) {
+         nir_lower_variable_initializers(s, nir_var_function_temp);
+         nir_lower_returns(s);
+         nir_inline_functions(s);
+         nir_opt_deref(s);
+         nir_lower_indirect_derefs_to_if_else_trees(s, nir_var_function_temp, UINT32_MAX);
+         nir_lower_vars_to_ssa(s);
+         nir_opt_copy_prop(s);
+         nir_opt_constant_folding(s);
+         nir_opt_dce(s);
+         nir_validate_shader(s, "softfp64 library");
+         softfp64 = s;
+      }
+   }
+   simple_mtx_unlock(&mtx);
+   return softfp64;
+}
+
+static void
+bi_lower_fp64(nir_shader *nir)
+{
+   if (!bi_has_fp64_alu(nir))
+      return;
+
+   const nir_shader *softfp64 = bi_get_softfp64_nir(nir->options);
+   if (!softfp64)
+      return;
+
+   const nir_split_conversions_options split_opts = {
+      .callback = bi_fp64_split_conv_cb,
+   };
+   NIR_PASS(_, nir, nir_split_conversions, &split_opts);
+   NIR_PASS(_, nir, nir_lower_flrp, 64, false /* always_precise */);
+   NIR_PASS(_, nir, nir_opt_algebraic);
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, bi_is_fp64_alu, NULL);
+
+   /* Lower compound fp64 ops to basic fp64 ops before full software lowering */
+   NIR_PASS(_, nir, nir_lower_doubles, NULL,
+            nir_lower_ddiv | nir_lower_dmod | nir_lower_dsub | nir_lower_dceil);
+   NIR_PASS(_, nir, nir_lower_doubles, NULL,
+            nir_lower_drcp | nir_lower_dsqrt | nir_lower_drsq);
+   NIR_PASS(_, nir, nir_opt_algebraic);
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, bi_is_fp64_alu, NULL);
+
+   bool progress = false;
+   NIR_PASS(progress, nir, nir_lower_doubles, softfp64,
+            nir_lower_fp64_full_software);
+   if (progress) {
+      NIR_PASS(_, nir, nir_opt_deref);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+}
 
 static bool
 bi_use_kraid(nir_shader *nir, unsigned arch)
@@ -45,8 +191,11 @@ bi_lower_bit_size(const nir_instr *instr, void *data)
       case nir_op_fexp2:
       case nir_op_flog2:
       case nir_op_fpow:
-         // Kraid can handle 16-bit fexp/flog/fpow on v12+
-         if (opts->use_kraid && opts->arch >= 12)
+         /* v12 to v14 have FLOG.f16 and FEXP.f16 (FPOW.f16 with a 2.0 base);
+          * 16-bit fpow becomes fexp2(flog2(a) * b) in
+          * bifrost_nir_lower_algebraic_late.
+          */
+         if (opts->arch >= 12 && opts->arch <= 14)
             return 0;
          FALLTHROUGH;
       case nir_op_fsin:
@@ -199,13 +348,19 @@ bi_vectorize_filter(const nir_instr *instr, const void *data)
       return MAX2(1, 32 / bit_size);
 }
 
+struct mem_vectorize_data {
+   unsigned arch;
+   nir_variable_mode robust_modes;
+};
+
 static bool
 mem_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
                  unsigned num_components, int64_t hole_size,
                  nir_intrinsic_instr *low, nir_intrinsic_instr *high,
                  void *data)
 {
-   unsigned arch = *(unsigned *)data;
+   const struct mem_vectorize_data *vec_data = data;
+   unsigned arch = vec_data->arch;
 
    if (hole_size > 0)
       return false;
@@ -218,6 +373,19 @@ mem_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
    const unsigned max_bytes = 128u / 8u; /* LOAD.i128 */
 
    if (bytes > max_bytes)
+      return false;
+
+   /* A robust UBO load is bounds-checked against the size in the buffer
+    * descriptor, which PanVK rounds up to 16 bytes
+    * (robustUniformBufferAccessSizeAlignment). A merged load that stays in one
+    * 16-byte block is then wholly in or wholly out of bounds, whatever
+    * granularity the hardware checks at. One that crosses a block boundary
+    * could return zero for its in-bounds words if the check covers the whole
+    * access, which robustBufferAccess2 does not allow.
+    */
+   if (low->intrinsic == nir_intrinsic_load_ubo &&
+       (vec_data->robust_modes & nir_var_mem_ubo) &&
+       (align_mul < 16 || (align_offset % 16) + bytes > 16))
       return false;
 
    /* Valhall+ (v9+) supports unaligned load/store, so we don't need the
@@ -262,6 +430,14 @@ bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies)
       NIR_PASS(progress, nir, nir_opt_copy_prop);
       NIR_PASS(progress, nir, nir_opt_dce);
       NIR_PASS(progress, nir, nir_opt_cse);
+
+      /* A 32-bit variable that only ever holds 16-bit results (a float
+       * accumulator of half math, a switch picking among half values) turns
+       * into a 32-bit phi with a conversion on every edge and use. Move the
+       * conversions so the phi is 16-bit; run before peephole_select turns
+       * the small ones into bcsel.
+       */
+      NIR_PASS(progress, nir, nir_opt_phi_precision);
 
       nir_opt_peephole_select_options peephole_select_options = {
          .limit = 64,
@@ -814,6 +990,20 @@ static bool pan_nir_lower_buf_image_access(nir_shader *nir, unsigned arch);
 static bool bi_should_idvs(nir_shader *nir, const struct pan_compile_inputs *inputs);
 static bool bifrost_nir_lower_vs_atomics(nir_shader *nir);
 
+static bool
+bi_atomic_supported(const nir_instr *instr, UNUSED const void *data)
+{
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (nir_intrinsic_atomic_op(intr)) {
+   case nir_atomic_op_fadd:
+   case nir_atomic_op_fmin:
+   case nir_atomic_op_fmax:
+      return false;
+   default:
+      return true;
+   }
+}
+
 void
 bifrost_postprocess_nir(nir_shader *nir,
                         const struct pan_compile_inputs *inputs,
@@ -904,6 +1094,7 @@ bifrost_postprocess_nir(nir_shader *nir,
 
    NIR_PASS(_, nir, pan_nir_lower_tex, gpu_arch);
    NIR_PASS(_, nir, pan_nir_lower_image, gpu_arch);
+   NIR_PASS(_, nir, nir_lower_atomics, bi_atomic_supported);
 
    /* Remove useless movs left behind from lower_io_to_scalar/vectorize_io */
    NIR_PASS(_, nir, nir_opt_copy_prop);
@@ -928,19 +1119,38 @@ bifrost_postprocess_nir(nir_shader *nir,
     * test case: dEQP-VK.subgroups.ballot_broadcast.compute.subgroupbroadcast_u8vec3
     * TODO: Fix RA and re-enable temp vectorization.
     */
+   const struct mem_vectorize_data vectorize_data = {
+      .arch = gpu_arch,
+      .robust_modes = inputs->robust_modes,
+   };
    nir_load_store_vectorize_options vectorize_opts = {
       .modes = nir_var_mem_global |
                nir_var_mem_shared |
                nir_var_mem_ubo /* | nir_var_mem_temp */,
       .callback = mem_vectorize_cb,
-      .cb_data = (void *)&gpu_arch,
+      .cb_data = (void *)&vectorize_data,
       .robust_modes = inputs->robust_modes,
    };
 
-   /* Only allow vectorization of SSBOs when no robustness2 is configured */
+   /* SSBO loads are only vectorized when SSBO access is not robust at all
+    * (neither robustBufferAccess nor robustBufferAccess2).
+    */
    if (!(inputs->robust_modes & nir_var_mem_ssbo))
       vectorize_opts.modes |= nir_var_mem_ssbo;
 
+   /* The vectorizer only merges accesses whose buffer index and offset terms
+    * are the same SSA values (entry_key_equals), and nothing has optimized
+    * the address arithmetic since it was built: PanVK's valhall_pack_buf_idx
+    * packs the buffer index again for every access, and nir_lower_explicit_io
+    * builds every offset from a vec3 address of its own, which copy
+    * propagation above only flattened. Without constant folding, a constant
+    * offset stays iadd(0, k), which the vectorizer reads as a distinct term
+    * per access (compute shaders, where no pass folds them before this);
+    * without CSE, every access keeps its own index.
+    */
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_cse);
+   NIR_PASS(_, nir, nir_opt_dce);
    NIR_PASS(_, nir, nir_opt_load_store_vectorize, &vectorize_opts);
 
    /* Our OpenCL compiler (src/panfrost/clc/pan_compile.c) has a very weird and
@@ -1065,6 +1275,9 @@ bifrost_postprocess_nir(nir_shader *nir,
    /* Lower constant idiv before we lower 64-bit integers */
    NIR_PASS(_, nir, nir_opt_idiv_const, 8);
 
+   /* Lower 64-bit floats to software (int64/int32) before lowering int64 */
+   bi_lower_fp64(nir);
+
    /* Lower 64-bit integers */
    NIR_PASS(_, nir, nir_lower_64bit_phis);
    NIR_PASS(_, nir, nir_lower_int64);
@@ -1110,6 +1323,30 @@ lower_buf_image_access(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    nir_def *res_handle = intr->src[0].ssa;
    nir_def *buf_index = nir_channel(b, intr->src[1].ssa, 0);
+
+   /* On pre-Valhall, LEA_ATTR encodes the register format in the conversion
+    * descriptor; the LOAD_CVT and ST_CVT format fields are not encoded.
+    *
+    * Use F16 for 16-bit float operations, while 32-bit operations use
+    * auto32 to avoid clamping.  Due to SPIR-V limitations, the source type
+    * is not fully reliable: it reports uint32 even for write_imagei,
+    * causing a u32 -> s32 -> u32 roundtrip.
+    */
+   nir_alu_type cvt_type = 32; /* auto32 */
+   if (intr->intrinsic == nir_intrinsic_image_store &&
+       intr->src[3].ssa->bit_size == 16) {
+      ASSERTED nir_alu_type T = nir_intrinsic_src_type(intr);
+
+      assert(nir_alu_type_get_base_type(T) == nir_type_float);
+      cvt_type = nir_type_float16;
+   } else if (intr->intrinsic == nir_intrinsic_image_load &&
+              intr->def.bit_size == 16) {
+      ASSERTED nir_alu_type T = nir_intrinsic_dest_type(intr);
+
+      assert(nir_alu_type_get_base_type(T) == nir_type_float);
+      cvt_type = nir_type_float16;
+   }
+
    nir_def *texel_addr, *icd;
    if (*arch >= 9) {
       texel_addr = nir_lea_buf_pan(b, res_handle, buf_index);
@@ -1117,7 +1354,7 @@ lower_buf_image_access(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    } else {
       nir_def *attr = nir_lea_attr_pan(b, res_handle, buf_index,
                                        nir_imm_int(b, 0),
-                                       .src_type = 32,
+                                       .src_type = cvt_type,
                                        .desc_set = BI_TABLE_ATTRIBUTE_1);
       texel_addr = nir_channels(b, attr, BITFIELD_MASK(2));
       icd = nir_channel(b, attr, 2);
@@ -1129,24 +1366,20 @@ lower_buf_image_access(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_def_replace(&intr->def, texel_addr);
       break;
    case nir_intrinsic_image_load: {
-      nir_def *loaded_mem = nir_load_global_cvt_pan(
-         b, intr->def.num_components, intr->def.bit_size, texel_addr, icd,
-         .dest_type = nir_intrinsic_dest_type(intr));
+      nir_def *loaded_mem = (*arch >= 9)
+         ? pan_nir_load_va_buf_texel(b, intr->def.num_components,
+                                     intr->def.bit_size, texel_addr,
+                                     res_handle, nir_intrinsic_dest_type(intr))
+         : nir_load_global_cvt_pan(b, intr->def.num_components,
+                                   intr->def.bit_size, texel_addr, icd,
+                                   .dest_type = nir_intrinsic_dest_type(intr));
       nir_def_replace(&intr->def, loaded_mem);
       break;
    }
    case nir_intrinsic_image_store: {
-      /* Due to SPIR-V limitations, the source type is not fully reliable: it
-       * reports uint32 even for write_imagei. This causes an incorrect
-       * u32->s32->u32 roundtrip which incurs an unwanted clamping. Use auto32
-       * instead, which will match per the OpenCL spec. Of course this does
-       * not work for 16-bit stores, but those are not available in OpenCL.
-       */
-      ASSERTED nir_alu_type T = nir_intrinsic_src_type(intr);
-      assert(nir_alu_type_get_type_size(T) == 32);
-
       nir_def *value = intr->src[3].ssa;
-      nir_store_global_cvt_pan(b, value, texel_addr, icd, .src_type = 32);
+      nir_store_global_cvt_pan(b, value, texel_addr, icd,
+                               .src_type = cvt_type);
       nir_instr_remove(&intr->instr);
       break;
    }
@@ -1161,7 +1394,7 @@ static bool
 pan_nir_lower_buf_image_access(nir_shader *shader, unsigned arch)
 {
    return nir_shader_intrinsics_pass(shader, lower_buf_image_access,
-                                     nir_metadata_control_flow, &arch);
+                                     nir_metadata_none, &arch);
 }
 
 /* Decide if Index-Driven Vertex Shading should be used for a given shader */
@@ -1293,7 +1526,7 @@ bifrost_make_unified_idvs_shader(nir_shader *nir)
    b->cursor = nir_before_impl(impl);
    nir_def *shader_output = nir_load_shader_output_pan(b);
 
-   nir_block *out_blocks[VA_SHADER_OUTPUT_COUNT] = {NULL};
+   nir_if *out_ifs[VA_SHADER_OUTPUT_COUNT] = {NULL};
 
    for (enum va_shader_output out = 0; out < VA_SHADER_OUTPUT_COUNT; ++out) {
       nir_def *cond =
@@ -1303,21 +1536,22 @@ bifrost_make_unified_idvs_shader(nir_shader *nir)
                                      NULL);
       nir_pop_if(b, NULL);
 
-      out_blocks[out] = nir_if_first_then_block(nif);
+      out_ifs[out] = nif;
    }
 
    /* After messing around with the CFG, reindex blocks. */
    nir_index_blocks(impl);
 
    /* This is more or less what nir_inline_sysval does, except that it uses a
-    * different constant depending on which of the out_blocks the intrinsic
+    * different constant depending on which of the copies the intrinsic
     * instruction is in.
+    *
+    * Every block of a copy is walked, not only its first: the output stores
+    * and the load_shader_output_pan that guards them come after the shader's
+    * own control flow (pan_nir_lower_vs_outputs puts them at the end).
     */
    for (enum va_shader_output out = 0; out < VA_SHADER_OUTPUT_COUNT; ++out) {
-      nir_block *out_block = out_blocks[out];
-      assert(out_block);
-
-      nir_foreach_block_in_cf_node_safe(block, &out_block->cf_node) {
+      nir_foreach_block_in_cf_node_safe(block, &out_ifs[out]->cf_node) {
          nir_foreach_instr_safe(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
