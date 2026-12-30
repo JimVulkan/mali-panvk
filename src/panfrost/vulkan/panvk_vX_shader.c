@@ -2106,14 +2106,14 @@ static const struct vk_shader_ops panvk_shader_ops;
  * A clip distance is exact that way -- the interpolated distance is negative exactly where the
  * clipped part of the primitive is. A cull distance is not: the primitive goes only when EVERY
  * vertex is negative, and an interpolated distance is also negative near a single negative
- * vertex. So the vertex shader writes each cull distance as an indicator instead, 1 for negative
- * and 0 otherwise. Interpolated with weights that sum to one, it reaches 1 only when all three
- * vertices are negative, which is the test the fragment shader makes.
+ * vertex. So the vertex shader writes each cull distance as an indicator instead, -1 for negative
+ * and 0 otherwise. Interpolated with weights that sum to one, it reaches -1 only when all three
+ * vertices are negative. So the fragment shader makes the same test for both, with another limit
+ * (panvk_clip_limit).
  *
  * A fragment shader compiled without its vertex shader (graphics pipeline libraries) does not
- * know which slots are which, and tests all 8 as clip distances: an indicator is never negative
- * and a slot the vertex shader does not write reads as 0, so clipping stays exact and culling
- * waits for the linked pipeline.
+ * know which slots are which, and one that was not written may read as anything. So each draw
+ * tells it the limits (fs.clip_limits).
  */
 static bool
 panvk_nir_lower_cull_vs(nir_shader *nir, unsigned clip_count)
@@ -2146,7 +2146,7 @@ panvk_nir_lower_cull_vs(nir_shader *nir, unsigned clip_count)
             nir_def *index = nir_iadd_imm(&b, d->arr.index.ssa,
                                           (var->data.location - VARYING_SLOT_CLIP_DIST0) * 4 +
                                              var->data.location_frac);
-            nir_def *cull = nir_b2f32(&b, nir_flt_imm(&b, v, 0.0));
+            nir_def *cull = nir_fneg(&b, nir_b2f32(&b, nir_flt_imm(&b, v, 0.0)));
             nir_def *out = nir_bcsel(&b, nir_uge_imm(&b, index, clip_count), cull, v);
             nir_src_rewrite(&intr->src[1], out);
             progress = true;
@@ -2285,10 +2285,12 @@ gs_builtin_outputs(const nir_shader *nir, struct panvk_shader_variant *variant)
       variant->gs.outputs_written |= BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST1);
 }
 
+/* Negative counts: unknown here, each draw tells the limits. */
 static bool
-panvk_nir_lower_clip_cull_fs(nir_shader *nir, unsigned clip_count, unsigned cull_count)
+panvk_nir_lower_clip_cull_fs(nir_shader *nir, int clip_count, int cull_count)
 {
-   const unsigned total = clip_count + cull_count;
+   const bool by_draw = clip_count < 0;
+   const unsigned total = by_draw ? 8 : clip_count + cull_count;
    if (!total)
       return false;
 
@@ -2311,8 +2313,10 @@ panvk_nir_lower_clip_cull_fs(nir_shader *nir, unsigned clip_count, unsigned cull
       if (!vals[i / 4])
          vals[i / 4] = nir_load_var(&b, in[i / 4]);
       nir_def *v = nir_channel(&b, vals[i / 4], i % 4);
-      nir_def *out = i < clip_count ? nir_flt_imm(&b, v, 0.0) : nir_fge_imm(&b, v, 0.9999);
-      kill = nir_ior(&b, kill, out);
+      nir_def *limit = by_draw
+                          ? load_sysval(&b, graphics, 32, fs.clip_limits[i])
+                          : nir_imm_float(&b, panvk_clip_limit(i, clip_count, cull_count));
+      kill = nir_ior(&b, kill, nir_flt(&b, v, limit));
    }
    nir_discard_if(&b, kill);
 
@@ -2606,14 +2610,10 @@ panvk_compile_shader(struct panvk_device *dev,
                &variant->fs.tile_image_s_read);
 
       /* Clip and cull distances, see panvk_nir_lower_clip_cull_fs. Unknown counts (a fragment
-       * shader compiled on its own) test all 8 as clip distances, when the application may
-       * use them at all. */
-      if (prev_clip_count < 0) {
-         const bool may_clip = dev->vk.enabled_features.shaderClipDistance ||
-                               dev->vk.enabled_features.shaderCullDistance;
-         prev_clip_count = may_clip ? 8 : 0;
-         prev_cull_count = 0;
-      }
+       * shader compiled on its own) are left to the draw, when the application may use any. */
+      if (prev_clip_count < 0 && !dev->vk.enabled_features.shaderClipDistance &&
+          !dev->vk.enabled_features.shaderCullDistance)
+         prev_clip_count = prev_cull_count = 0;
       NIR_PASS(_, nir, panvk_nir_lower_clip_cull_fs, prev_clip_count, prev_cull_count);
       if (prev_gs_viewport)
          NIR_PASS(_, nir, panvk_nir_lower_viewport_scissor_fs);

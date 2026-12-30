@@ -691,7 +691,7 @@ lower_emit_vertex(nir_builder *b, nir_intrinsic_instr *intr, struct lower_gs_sta
 
          /* gl_ClipDistance and gl_CullDistance (compact float arrays): element i goes to
           * component i % 4 of VARYING_SLOT_CLIP_DIST0 + i / 4, clip distances first, each cull
-          * distance as an indicator (1 when negative), as panvk_nir_lower_cull_vs stores them
+          * distance as an indicator (-1 when negative), as panvk_nir_lower_cull_vs stores them
           * from a vertex shader. Combined arrays put gl_CullDistance right after the clip
           * distances, in CLIP_DIST1 when there are four or more of them. */
          const bool is_clip = loc == VARYING_SLOT_CLIP_DIST0 || loc == VARYING_SLOT_CLIP_DIST1;
@@ -708,7 +708,7 @@ lower_emit_vertex(nir_builder *b, nir_intrinsic_instr *intr, struct lower_gs_sta
                if (v->bit_size != 32)
                   continue;
                if (i >= opts->clip_count)
-                  v = nir_b2f32(b, nir_flt_imm(b, v, 0.0));               nir_def *offset = load_slot_offset(b, st->out_offsets, VARYING_SLOT_CLIP_DIST0 + i / 4);
+                  v = nir_fneg(b, nir_b2f32(b, nir_flt_imm(b, v, 0.0)));               nir_def *offset = load_slot_offset(b, st->out_offsets, VARYING_SLOT_CLIP_DIST0 + i / 4);
                nir_push_if(b, nir_ine_imm(b, offset, PANVK_GS_SLOT_UNUSED));
                nir_def *byte = nir_iadd(b, nir_imul(b, slot, st->out_general_stride),
                                         nir_iadd_imm(b, offset, (i % 4) * 4));

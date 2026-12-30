@@ -179,6 +179,8 @@ struct panvk_graphics_sysvals {
       /* PANVK_GS_MAX_VIEWPORTS x {min x, min y, max x, max y} in pixels, max exclusive: the
        * scissor of each viewport a geometry shader can name. 0 when none does. */
       aligned_u64 viewport_rects;
+      /* panvk_clip_limit(), for a fragment shader compiled without the shader before it. */
+      float clip_limits[8];
    } fs;
 
    struct panvk_input_attachment_info iam[INPUT_ATTACHMENT_MAP_SIZE];
@@ -625,6 +627,14 @@ panvk_shader_hw_variant(const struct panvk_shader *shader)
       return NULL;
 
    return &shader->variants[0];
+}
+
+/* A fragment goes where one of its clip or cull distances, i counting through both, is below this
+ * (panvk_nir_lower_cull_vs). Nothing is below the limit of one that is not there. */
+static inline float
+panvk_clip_limit(unsigned i, unsigned clip_count, unsigned cull_count)
+{
+   return i < clip_count ? 0.0f : i < clip_count + cull_count ? -0.9999f : -INFINITY;
 }
 
 static inline uint64_t
