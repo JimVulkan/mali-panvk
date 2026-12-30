@@ -948,6 +948,17 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.first_vertex, info->vertex.base);
    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.base_instance, info->instance.base);
 
+   if (gfx_state_dirty(cmdbuf, VS) || gfx_state_dirty(cmdbuf, GS) ||
+       gfx_state_dirty(cmdbuf, FS)) {
+      const struct panvk_shader_variant *prev =
+         panvk_clip_source(&cmdbuf->state.gfx);
+
+      for (unsigned i = 0; prev && i < 8; i++) {
+         set_gfx_sysval(cmdbuf, dirty_sysvals, fs.clip_limits[i],
+                        panvk_clip_limit(i, prev->gs.vs_clip_count, prev->gs.vs_cull_count));
+      }
+   }
+
 #if PAN_ARCH < 9
    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.raw_vertex_offset,
                   info->vertex.raw_offset);

@@ -486,6 +486,23 @@ panvk_select_tiler_hierarchy_mask(const struct panvk_physical_device *phys_dev,
    return hierarchy_mask;
 }
 
+/* The shader whose clip and cull distances a fragment shader tests that was compiled without it,
+ * NULL for any other fragment shader. On v9+ those of a geometry or tess eval shader do not reach
+ * it yet, and the vertex shader in front of it counts none. */
+static inline const struct panvk_shader_variant *
+panvk_clip_source(const struct panvk_cmd_graphics_state *state)
+{
+   const struct panvk_shader_variant *fs =
+      panvk_shader_only_variant(state->fs.shader);
+   if (!fs || !shader_uses_sysval(fs, graphics, fs.clip_limits))
+      return NULL;
+
+   const struct panvk_shader *gs =
+      state->gs.app_shader ? state->gs.app_shader : state->tess.tes;
+   return PAN_ARCH < 9 && gs ? panvk_shader_only_variant(gs)
+                             : panvk_shader_hw_variant(state->vs.shader);
+}
+
 static inline bool
 fs_required(const struct panvk_cmd_graphics_state *state,
             const struct vk_dynamic_graphics_state *dyn_state)
